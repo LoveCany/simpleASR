@@ -1,0 +1,45 @@
+# Python environments and bytecode
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Test, lint, type-check, and coverage output
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+.test-tmp/
+
+# Build and packaging output
+build/
+dist/
+*.whl
+
+# Local uv download/build cache (uv.lock remains tracked)
+.uv-cache/
+
+# Local runtime state and large model weights
+/models/
+/output/
+/*.ass
+/*.review.json
+*.wav.tmp
+
+# Environment files and logs
+.env
+.env.*
+!.env.example
+*.log
+*.tmp
+
+# Editor and operating-system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*~
+~$*
