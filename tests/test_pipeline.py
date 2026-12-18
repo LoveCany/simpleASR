@@ -97,3 +97,39 @@ def test_cli_preserves_config_overrides_and_default_output(tmp_path, monkeypatch
         ]
     )
     assert cli.run(args) == 0
+
+
+def test_cli_passes_acoustic_export_option_without_changing_review(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "audio.wav"
+    config_path = tmp_path / "config.json"
+    config_path.write_text("{}", encoding="utf-8")
+    acoustic = tmp_path / "out.acoustic.json"
+    review = tmp_path / "out.review.json"
+    calls = []
+
+    def fake_transcribe(*args, **kwargs):
+        calls.append((args, kwargs))
+        return 1, "cpu"
+
+    monkeypatch.setattr(cli, "transcribe_to_ass", fake_transcribe)
+    args = cli.build_parser().parse_args(
+        [
+            "transcribe",
+            str(source),
+            "-c",
+            str(config_path),
+            "--acoustic-json",
+            str(acoustic),
+            "--review-json",
+            str(review),
+        ]
+    )
+    assert cli.run(args) == 0
+    assert calls[0][0][4] == review
+    assert calls[0][1] == {"acoustic_json": acoustic}
+    args.acoustic_json = config_path
+    import pytest
+
+    with pytest.raises(ValueError, match="configuration file"):
+        cli.run(args)
+    assert len(calls) == 1

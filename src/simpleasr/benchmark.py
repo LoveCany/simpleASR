@@ -1,0 +1,181 @@
+"""Local repeatable planning and artifact diagnostics (no network/model weights needed for planning)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections import Counter
+from pathlib import Path
+from unicodedata import category, normalize
+
+from simpleasr.artifacts import AcousticArtifact, load_artifact
+from simpleasr.chunking import ChunkPlan, plan_contiguous_chunks, plan_legacy_chunks
+from simpleasr.media import open_media
+from simpleasr.speech import VadPolicy, detect_speech
+from simpleasr.timeline import SampleRange
+
+
+def normalized_text(text: str) -> str:
+    return "".join(c for c in normalize("NFKC", text) if not c.isspace() and not category(c).startswith("P"))
+
+
+def edit_distance(reference: str, hypothesis: str) -> int:
+    """Myers bit-vector Levenshtein distance, exact for long Unicode transcripts."""
+    if not reference:
+        return len(hypothesis)
+    masks: dict[str, int] = {}
+    for i, char in enumerate(reference):
+        masks[char] = masks.get(char, 0) | (1 << i)
+    mask = (1 << len(reference)) - 1
+    last = 1 << (len(reference) - 1)
+    positive, negative = mask, 0
+    score = len(reference)
+    for char in hypothesis:
+        equal = masks.get(char, 0)
+        xv = equal | negative
+        xh = (((equal & positive) + positive) ^ positive) | equal
+        ph = negative | ~(xh | positive)
+        mh = positive & xh
+        score += int(bool(ph & last)) - int(bool(mh & last))
+        ph = (ph << 1) | 1
+        mh <<= 1
+        positive = (mh | ~(xv | ph)) & mask
+        negative = (ph & xv) & mask
+    return score
+
+
+def summarize_artifact(artifact: AcousticArtifact, reference: str | None = None) -> dict:
+    raw = artifact.raw_spans or ()
+    raw_count = sum(len(span.units) for span in raw)
+    issues = Counter(issue.code for issue in artifact.issues)
+    unprojected = issues["unprojected-timing"]
+    text = normalized_text(artifact.text)
+    reference_count = None
+    cer = None
+    if reference is not None:
+        ref = normalized_text(reference)
+        if not ref:
+            raise ValueError("reference is empty after normalization")
+        reference_count = len(ref)
+        cer = edit_distance(ref, text) / reference_count
+    return {
+        "source_id": artifact.audio.source_id,
+        "audio_id": artifact.audio.audio_id,
+        "duration_s": float(artifact.audio.timeline.duration_s),
+        "engine": artifact.engine,
+        "chunks": len(raw),
+        "cut_reasons": dict(Counter(span.cut_reason for span in raw if span.cut_reason)),
+        "raw_units": raw_count,
+        "effective_units": len(artifact.effective_units),
+        "unprojected_rate": unprojected / raw_count if raw_count else None,
+        "recognized_normalized_chars": len(text),
+        "span_diagnostics": [
+            {
+                "span_id": span.id,
+                "source_range_samples": [span.window.core.start, span.window.core.end] if span.window else None,
+                "normalized_chars": len(normalized_text(span.text)),
+                "raw_units": len(span.units),
+            }
+            for span in raw
+        ],
+        "issues": dict(issues),
+        "reference_chars": reference_count,
+        "cer": cer,
+    }
+
+
+def summarize_plan(plan: ChunkPlan, speech: tuple[SampleRange, ...]) -> dict:
+    rate = plan.timeline.sample_rate
+    cuts = [chunk.window.core.end for chunk in plan.chunks[:-1]]
+    # This is the cut's intersection with VAD-estimated padded speech, not
+    # manually verified acoustic ground truth.
+    in_speech = sum(any(span.start < cut < span.end for span in speech) for cut in cuts)
+    return {
+        "chunks": len(plan.chunks),
+        "cut_reasons": dict(Counter(chunk.cut_reason for chunk in plan.chunks)),
+        "cuts_in_vad_speech": in_speech,
+        "total_internal_cuts": len(cuts),
+        "min_source_s": min(chunk.window.core.count for chunk in plan.chunks) / rate,
+        "max_model_input_s": max(chunk.window.model_sample_count for chunk in plan.chunks) / rate,
+        "padding_samples": sum(chunk.window.padding_after for chunk in plan.chunks),
+        "cut_samples": cuts,
+    }
+
+
+def inspect_plans(source: Path, targets: list[float], search: float) -> dict:
+    from qwen_asr.inference.utils import MAX_FORCE_ALIGN_INPUT_SECONDS, normalize_audios, split_audio_into_chunks
+
+    with open_media(source) as media:
+        audio = media.decode_audio()
+        wave = normalize_audios(str(audio.path))[0]
+        rate = audio.timeline.sample_rate
+        evidence = detect_speech(audio.audio_id, audio.timeline, wave)
+        speech = evidence.speech_ranges(VadPolicy())
+        legacy = split_audio_into_chunks(wav=wave, sr=rate, max_chunk_sec=170, search_expand_sec=5, min_window_ms=100)
+        plans = {
+            "legacy-170": summarize_plan(
+                plan_legacy_chunks(audio.audio_id, audio.timeline, wave, legacy, MAX_FORCE_ALIGN_INPUT_SECONDS), speech
+            )
+        }
+        for target in targets:
+            for strategy in ("fixed", "vad-guided"):
+                plan = plan_contiguous_chunks(
+                    audio.audio_id,
+                    audio.timeline,
+                    wave,
+                    target_s=target,
+                    search_s=search if strategy == "vad-guided" else 0,
+                    hard_limit_s=MAX_FORCE_ALIGN_INPUT_SECONDS,
+                    speech_ranges=speech if strategy == "vad-guided" else None,
+                )
+                plans[f"{strategy}-{target:g}"] = summarize_plan(plan, speech)
+        return {
+            "source": str(source),
+            "audio_id": audio.audio_id,
+            "duration_s": float(audio.timeline.duration_s),
+            "sample_rate": rate,
+            "speech_ranges": len(speech),
+            "vad_estimated_speech_share": sum(span.count for span in speech) / audio.timeline.sample_count,
+            "vad_policy": {"threshold": 0.35, "min_speech_ms": 0, "min_silence_ms": 100, "speech_pad_ms": 40},
+            "search_s": search,
+            "plans": plans,
+        }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    plans = commands.add_parser("plan", help="inspect candidate cuts without loading ASR weights")
+    plans.add_argument("inputs", type=Path, nargs="+")
+    plans.add_argument("--targets", type=float, nargs="+", default=[30, 60])
+    plans.add_argument("--search-s", type=float, default=5)
+    compare = commands.add_parser("compare", help="summarize previously exported acoustic artifacts")
+    compare.add_argument("inputs", type=Path, nargs="+")
+    compare.add_argument("--reference", type=Path, help="human reference text for the same source")
+    for command in (plans, compare):
+        command.add_argument("-o", "--output", type=Path)
+    args = parser.parse_args()
+    if args.command == "plan":
+        result = []
+        for source in args.inputs:
+            print(f"Planning {source.name}", flush=True)
+            result.append(inspect_plans(source, args.targets, args.search_s))
+    else:
+        artifacts = [load_artifact(path) for path in args.inputs]
+        if len({a.audio.audio_id for a in artifacts}) != 1:
+            parser.error("compare requires artifacts of the same normalized audio asset")
+        reference = args.reference.read_text(encoding="utf-8-sig") if args.reference else None
+        result = [
+            {"artifact": str(path), **summarize_artifact(artifact, reference)}
+            for path, artifact in zip(args.inputs, artifacts, strict=True)
+        ]
+    payload = json.dumps(result, ensure_ascii=False, indent=2)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(payload, encoding="utf-8")
+    else:
+        print(payload)
+
+
+if __name__ == "__main__":
+    main()

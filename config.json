@@ -1,5 +1,5 @@
 {
-  "engine": "faster-whisper-v3",
+  "engine": "qwen3-asr",
   "models": {
     "faster_whisper_v2": "models/faster-whisper-large-v2",
     "faster_whisper_v3": "models/faster-whisper-large-v3",

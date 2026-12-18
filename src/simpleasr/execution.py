@@ -10,8 +10,10 @@ from math import isfinite
 from pathlib import Path
 from typing import Literal
 
+from .chunking import validate_chunk_policy
 from .config import AppConfig, resolve_path
 from .engines import ENGINE_REGISTRY, MODEL_SPECS, QWEN_LANGUAGE_ALIASES, EngineCapability
+from .speech import VadPolicy
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,7 +32,7 @@ class ExecutionPlan:
     cuda_precision: str
     language: str | None
     stages: tuple[str, ...]
-    chunking: Literal["native", "legacy-low-energy"]
+    chunking: Literal["native", "legacy-low-energy", "fixed", "vad-guided"]
     native_vad_enabled: bool
     staged_gpu: bool
     inactive_options: tuple[str, ...]
@@ -131,12 +133,45 @@ def resolve_execution_plan(config: AppConfig, base: Path) -> ExecutionPlan:
         if not config.alignment.enabled:
             raise ValueError("Qwen3-ASR requires alignment.enabled=true for ASS timestamps")
         assert capability.max_window_s is not None
-        validate_alignment_window(
-            config.alignment.max_window_s,
-            config.alignment.boundary_search_s,
-            capability.max_window_s,
-            config.alignment.energy_window_ms,
-        )
+        strategy = config.chunking.strategy
+        if strategy == "legacy-low-energy":
+            validate_alignment_window(
+                config.alignment.max_window_s,
+                config.alignment.boundary_search_s,
+                capability.max_window_s,
+                config.alignment.energy_window_ms,
+            )
+            ignored.extend(
+                field
+                for field in _changed_fields(config.chunking, default.chunking, "chunking")
+                if field != "chunking.strategy"
+            )
+        elif strategy in ("fixed", "vad-guided"):
+            validate_chunk_policy(
+                config.chunking.target_s,
+                config.chunking.search_s if strategy == "vad-guided" else 0,
+                capability.max_window_s,
+            )
+            ignored.extend(
+                field
+                for field in _changed_fields(config.alignment, default.alignment, "alignment")
+                if field != "alignment.enabled"
+            )
+            if strategy == "vad-guided":
+                VadPolicy(
+                    config.chunking.vad_threshold,
+                    0,
+                    config.chunking.vad_min_silence_ms,
+                    config.chunking.vad_speech_pad_ms,
+                )
+            else:
+                ignored.extend(
+                    field
+                    for field in _changed_fields(config.chunking, default.chunking, "chunking")
+                    if field not in ("chunking.strategy", "chunking.target_s")
+                )
+        else:
+            raise ValueError("chunking.strategy must be legacy-low-energy, fixed or vad-guided")
         _number(config.qwen.max_new_tokens, "qwen.max_new_tokens", minimum=1, integer=True)
         _number(config.qwen.max_inference_batch_size, "qwen.max_inference_batch_size", minimum=1, integer=True)
         _boolean(config.qwen.staged_gpu, "qwen.staged_gpu")
@@ -149,7 +184,7 @@ def resolve_execution_plan(config: AppConfig, base: Path) -> ExecutionPlan:
             if getattr(common, name) != getattr(default.inference, name):
                 ignored.append(f"inference.{name}")
         stages = ("chunk-plan", "recognition", "alignment", "assembly")
-        chunking, native_vad_enabled, staged_gpu = "legacy-low-energy", False, config.qwen.staged_gpu
+        chunking, native_vad_enabled, staged_gpu = strategy, False, config.qwen.staged_gpu
     elif capability.adapter_family == "whisper":
         if language is not None and language not in capability.languages:
             raise ValueError(f"inference.language {language!r} is unsupported by {capability.name}")
@@ -182,7 +217,8 @@ def resolve_execution_plan(config: AppConfig, base: Path) -> ExecutionPlan:
             _number(config.whisper.hallucination_silence_s, "whisper.hallucination_silence_s")
         _number(config.whisper.repetition_penalty, "whisper.repetition_penalty", strict=True)
         _number(config.whisper.no_repeat_ngram_size, "whisper.no_repeat_ngram_size", integer=True)
-        inactive.extend(("alignment", "qwen"))
+        inactive.extend(("alignment", "qwen", "chunking"))
+        ignored.extend(_changed_fields(config.chunking, default.chunking, "chunking"))
         ignored.extend(_changed_fields(config.alignment, default.alignment, "alignment"))
         ignored.extend(_changed_fields(config.qwen, default.qwen, "qwen"))
         stages = ("native-recognition-timing", "assembly")

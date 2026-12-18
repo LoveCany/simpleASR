@@ -57,7 +57,13 @@ def build_parser() -> argparse.ArgumentParser:
     transcribe.add_argument("--device", help="auto, cpu, cuda:0")
     transcribe.add_argument("--language", help="shared language code, default ja")
     transcribe.add_argument("--context", help="shared vocabulary/context hint")
+    transcribe.add_argument(
+        "--chunk-strategy", choices=("legacy-low-energy", "fixed", "vad-guided"), help="external Qwen chunking strategy"
+    )
+    transcribe.add_argument("--chunk-target-s", type=float, help="target seconds for fixed or VAD chunking")
+    transcribe.add_argument("--chunk-search-s", type=float, help="VAD boundary search radius in seconds")
     transcribe.add_argument("--review-json", type=Path, help="export AI-editable transcript/cue document")
+    transcribe.add_argument("--acoustic-json", type=Path, help="export raw and effective acoustic evidence")
     download = commands.add_parser("download-models", help="download complete Hugging Face snapshots")
     download.add_argument("--engine", choices=(*REPOSITORIES.keys(), "all"), required=True)
     download.add_argument("--dir", type=Path, default=Path("models"))
@@ -107,9 +113,24 @@ def run(args: argparse.Namespace) -> int:
         config.inference.language = args.language
     if args.context is not None:
         config.inference.context = args.context
+    if args.chunk_strategy is not None:
+        config.chunking.strategy = args.chunk_strategy
+    if args.chunk_target_s is not None:
+        config.chunking.target_s = args.chunk_target_s
+    if args.chunk_search_s is not None:
+        config.chunking.search_s = args.chunk_search_s
     output = (args.output or args.input.with_suffix(".ass")).resolve()
+    if args.acoustic_json and args.acoustic_json.resolve() == (args.config or Path("config.json")).resolve():
+        raise ValueError("acoustic JSON must not overwrite the configuration file")
+    artifact_options = {"acoustic_json": args.acoustic_json.resolve()} if args.acoustic_json else {}
     count, device = transcribe_to_ass(
-        args.input, output, config, base, args.review_json.resolve() if args.review_json else None, print_progress
+        args.input,
+        output,
+        config,
+        base,
+        args.review_json.resolve() if args.review_json else None,
+        print_progress,
+        **artifact_options,
     )
     print(f"Created {output} ({count} cues, engine={config.engine}, device={device})")
     return 0

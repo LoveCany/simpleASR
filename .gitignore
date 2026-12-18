@@ -24,9 +24,16 @@ dist/
 # Local runtime state and large model weights
 /models/
 /output/
+/test_samples/
 /*.ass
 /*.review.json
+*.acoustic.json
 *.wav.tmp
+
+# Local development plans and architecture notes
+/TODO.md
+/ARCHITECTURE.md
+/STRUCTURE.md
 
 # Environment files and logs
 .env

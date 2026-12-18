@@ -112,6 +112,55 @@ The defaults target a 16 GB consumer GPU:
 
 If Qwen still runs out of memory, reduce `alignment.max_window_s` to 120, 90, or 60. Disabling `staged_gpu` keeps both models on the GPU and should only be used on devices with substantially more memory.
 
+### Experimental Qwen chunking controls
+
+The legacy low-energy planner remains the default until accuracy is verified
+against human references. Two alternative planners preserve the same complete
+source audio and use the same window for recognition and forced alignment:
+
+- `fixed`: deterministic windows; a useful control for isolating window length.
+- `vad-guided`: Silero speech probabilities on the original 16 kHz sample
+  clock; prefer gaps near the target, otherwise cut deterministically at the
+  target and record `vad-forced-cut`. No silence is deleted or concatenated.
+
+```powershell
+uv run --no-sync simpleasr transcribe input.mkv --engine qwen3-asr `
+  --chunk-strategy vad-guided --chunk-target-s 30 --chunk-search-s 5 `
+  --acoustic-json output.acoustic.json -o output.ass
+```
+
+Equivalent optional config section (does not affect Faster Whisper's native VAD):
+
+```json
+"chunking": {
+  "strategy": "vad-guided",
+  "target_s": 30.0,
+  "search_s": 5.0,
+  "vad_threshold": 0.35,
+  "vad_min_silence_ms": 100,
+  "vad_speech_pad_ms": 40
+}
+```
+
+For the new strategies, reduce `chunking.target_s` if memory is insufficient;
+`alignment.max_window_s` and its search settings only control the legacy route.
+For VAD-guided planning, target plus search must fit the aligner hard limit.
+VAD tuning is experimental and does not itself refine final word timestamps.
+
+To compare plans without loading ASR weights or compare exported acoustic artifacts:
+
+```powershell
+uv run --no-sync python -m simpleasr.benchmark plan input.mkv `
+  --targets 20 30 45 60 90 -o planning.json
+uv run --no-sync python -m simpleasr.benchmark compare fixed.acoustic.json `
+  vad.acoustic.json -o comparison.json
+```
+
+Add `--reference reference.txt` to `compare` for normalized character error
+rate using a human transcript of the same audio. Cut intersections with VAD
+speech are diagnostic only, and invalid timing counts do not measure actual
+timestamp error or text recall. Keep local sample media and results out of Git.
+
 Example progress output:
 
 ```text
@@ -149,6 +198,28 @@ uv run --no-sync simpleasr render-review output.review.json -o output.refined.as
 
 The renderer rejects reversed or overlapping timelines.
 
+### Acoustic evidence (optional)
+
+For timing diagnostics, export a separate versioned acoustic artifact alongside
+the existing ASS and review file:
+
+```powershell
+uv run --no-sync simpleasr transcribe input.mkv `
+  --acoustic-json output.acoustic.json `
+  --review-json output.review.json `
+  -o output.ass
+```
+
+The acoustic JSON stores original recognized spans, raw timing evidence, exact
+audio ranges and padding, the effective acoustic transcript with evidence IDs,
+the inference-plan manifest and QA issues. It does not contain the temporary WAV
+or change the Review v1 schema. It reports timing anomalies without automatically
+repairing them. Qwen output with no usable timestamps can still be exported for
+diagnosis even when ASS generation fails. The library's
+`simpleasr.artifacts.load_artifact()` validates the artifact and exposes
+`to_transcript()` for replay without inference. The export may contain private
+recognized text, context hints and local model paths; do not commit it.
+
 ## Troubleshooting
 
 ### `cublas64_12.dll` cannot be loaded
@@ -167,8 +238,7 @@ Keep `max_inference_batch_size` at `1` and `staged_gpu` enabled. Reduce `alignme
 
 Repository architecture, dependency policy, test commands, formatting rules, and release checks are documented in [AGENTS.md](AGENTS.md).
 
-The [architecture roadmap](ARCHITECTURE.md) and [development TODO](TODO.md) describe
-the incremental foundation and planned features. Media contexts retain the original
+Local development notes (when present) describe the incremental foundation and planned features. Media contexts retain the original
 source and exact normalized WAV sample metadata; a separate timeline contract
 distinguishes source, model input and synthetic padding. Qwen now validates its
 legacy chunk plan against the normalized asset and uses separate recognition,

@@ -4,12 +4,15 @@ import logging
 from dataclasses import replace
 from pathlib import Path
 
-from ..chunking import ChunkPlan, PlannedChunk, plan_legacy_chunks
+from ..artifacts import AcousticArtifact
+from ..chunking import ChunkPlan, PlannedChunk, plan_contiguous_chunks, plan_legacy_chunks, validate_chunk_policy
 from ..config import AppConfig
 from ..cuda import select_device
+from ..evidence import EvidenceBundle
 from ..execution import ExecutionPlan, report_ignored_options, resolve_execution_plan, validate_alignment_window
 from ..media import AudioSource
-from ..staged import LocalTimedUnit, RecognizedSpan, assemble_legacy, report, run_staged
+from ..speech import VadPolicy, detect_speech
+from ..staged import LocalTimedUnit, RecognizedSpan, project_legacy, report, run_staged
 from ..timeline import AudioTimeline
 from ..types import Transcript
 from .base import ASRAdapter, ProgressCallback, require_local_model
@@ -52,12 +55,19 @@ class Qwen3ASRAdapter(ASRAdapter):
             )
         except ImportError as exc:
             raise RuntimeError("qwen-asr is not installed") from exc
-        _validate_window(
-            config.alignment.max_window_s,
-            config.alignment.boundary_search_s,
-            MAX_FORCE_ALIGN_INPUT_SECONDS,
-            config.alignment.energy_window_ms,
-        )
+        if plan.chunking == "legacy-low-energy":
+            _validate_window(
+                config.alignment.max_window_s,
+                config.alignment.boundary_search_s,
+                MAX_FORCE_ALIGN_INPUT_SECONDS,
+                config.alignment.energy_window_ms,
+            )
+        else:
+            validate_chunk_policy(
+                config.chunking.target_s,
+                config.chunking.search_s if plan.chunking == "vad-guided" else 0,
+                MAX_FORCE_ALIGN_INPUT_SECONDS,
+            )
         dtype = getattr(torch, plan.precision_for(self.device))
         device_map = self.device if self.device.startswith("cuda") else "cpu"
         self.plan = plan
@@ -88,11 +98,16 @@ class Qwen3ASRAdapter(ASRAdapter):
 
     def _raise_oom(self, stage: str, exc: BaseException) -> None:
         self._empty_cuda_cache()
+        key = "alignment.max_window_s" if self.config.chunking.strategy == "legacy-low-energy" else "chunking.target_s"
+        target = (
+            self.config.alignment.max_window_s
+            if self.config.chunking.strategy == "legacy-low-energy"
+            else self.config.chunking.target_s
+        )
         raise RuntimeError(
             f"CUDA ran out of memory during Qwen {stage}. "
             "qwen.max_inference_batch_size is already limited to one; "
-            f"reduce alignment.max_window_s from {self.config.alignment.max_window_s:g} "
-            "to 120, 90, or 60 seconds."
+            f"reduce {key} from {target:g} to a shorter window."
         ) from exc
 
     def _activate_asr(self) -> None:
@@ -116,6 +131,29 @@ class Qwen3ASRAdapter(ASRAdapter):
             raise ValueError("Qwen normalized waveform does not match media audio timeline")
         # The path-only API has no media identity; this identifier is run-local.
         audio_id = source.audio_id if source else f"normalized:{audio}"
+        strategy = self.config.chunking.strategy
+        if strategy != "legacy-low-energy":
+            policy = self.config.chunking
+            timeline = source.timeline if source else timeline
+            ranges = None
+            if strategy == "vad-guided":
+                evidence = detect_speech(audio_id, timeline, waveform)
+                ranges = evidence.speech_ranges(
+                    VadPolicy(policy.vad_threshold, 0, policy.vad_min_silence_ms, policy.vad_speech_pad_ms)
+                )
+                if not ranges:
+                    logging.getLogger(__name__).warning("VAD found no speech; preserving all samples with fixed cuts")
+            elif strategy != "fixed":
+                raise ValueError(f"unsupported chunking strategy: {strategy}")
+            return plan_contiguous_chunks(
+                audio_id,
+                timeline,
+                waveform,
+                target_s=policy.target_s,
+                search_s=policy.search_s if strategy == "vad-guided" else 0,
+                hard_limit_s=self.hard_limit_s,
+                speech_ranges=ranges,
+            )
         chunks = self.split_audio_into_chunks(
             wav=waveform,
             sr=self.sample_rate,
@@ -149,7 +187,14 @@ class Qwen3ASRAdapter(ASRAdapter):
         except self.torch.cuda.OutOfMemoryError as exc:
             self._raise_oom("alignment", exc)
         items = getattr(alignment, "items", alignment) if alignment else ()
-        return tuple(LocalTimedUnit(str(item.text), float(item.start_time), float(item.end_time)) for item in items)
+        return tuple(
+            LocalTimedUnit(
+                str(item.text),
+                None if item.start_time is None else float(item.start_time),
+                None if item.end_time is None else float(item.end_time),
+            )
+            for item in items
+        )
 
     def _switch_to_alignment(self) -> None:
         try:
@@ -171,12 +216,34 @@ class Qwen3ASRAdapter(ASRAdapter):
                 logging.getLogger(__name__).exception("Could not clear Qwen CUDA cache after failure")
 
     def transcribe_audio(self, audio: AudioSource, progress: ProgressCallback | None = None) -> Transcript:
-        return self._transcribe(audio.path, progress, audio)
+        transcript, _ = self._transcribe(audio.path, progress, audio)
+        self._require_timestamps(transcript)
+        return transcript
 
     def transcribe(self, audio: Path, progress: ProgressCallback | None = None) -> Transcript:
-        return self._transcribe(audio, progress, None)
+        transcript, _ = self._transcribe(audio, progress, None)
+        self._require_timestamps(transcript)
+        return transcript
 
-    def _transcribe(self, audio: Path, progress: ProgressCallback | None, source: AudioSource | None) -> Transcript:
+    @staticmethod
+    def _require_timestamps(transcript: Transcript) -> None:
+        if not transcript.units:
+            raise RuntimeError("Qwen3 ForcedAligner returned no timestamps")
+
+    def transcribe_artifact(self, audio: AudioSource, progress: ProgressCallback | None = None) -> AcousticArtifact:
+        transcript, evidence = self._transcribe(audio.path, progress, audio)
+        return AcousticArtifact.from_result(
+            audio,
+            transcript,
+            evidence,
+            plan=getattr(self, "plan", None),
+            device=self.device,
+            render_error=None if transcript.units else "Qwen3 ForcedAligner returned no timestamps",
+        )
+
+    def _transcribe(
+        self, audio: Path, progress: ProgressCallback | None, source: AudioSource | None
+    ) -> tuple[Transcript, EvidenceBundle]:
         try:
             report(progress, "split-audio", 0, 1)
             plan = self._plan(audio, source)
@@ -199,21 +266,29 @@ class Qwen3ASRAdapter(ASRAdapter):
             self._release_after_failure()
             raise
 
-        text, language, units = assemble_legacy(results)
-        if not units:
-            raise RuntimeError("Qwen3 ForcedAligner returned no timestamps")
-        return Transcript(
+        text, language, units, evidence = project_legacy(results, plan.timeline.sample_rate)
+        transcript = Transcript(
             self.name,
             language or self.language,
             text,
             units,
             {
                 "alignment": "Qwen3-ForcedAligner-0.6B",
-                "chunk_strategy": "low-energy/no-overlap/no-gap",
+                "chunk_strategy": "low-energy/no-overlap/no-gap"
+                if self.config.chunking.strategy == "legacy-low-energy"
+                else self.config.chunking.strategy,
                 "chunk_count": len(plan.chunks),
-                "chunk_offsets_s": [chunk.legacy_offset_s for chunk in plan.chunks],
-                "target_window_s": self.config.alignment.max_window_s,
+                "chunk_offsets_s": [
+                    chunk.legacy_offset_s
+                    if chunk.legacy_offset_s is not None
+                    else float(plan.timeline.normalized_time_s(chunk.window.core.start))
+                    for chunk in plan.chunks
+                ],
+                "target_window_s": self.config.alignment.max_window_s
+                if self.config.chunking.strategy == "legacy-low-energy"
+                else self.config.chunking.target_s,
                 "inference_batch_size": self.config.qwen.max_inference_batch_size,
                 "staged_gpu": self.config.qwen.staged_gpu,
             },
         )
+        return transcript, evidence

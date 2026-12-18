@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from math import isfinite
 from pathlib import Path
 
+from ..artifacts import AcousticArtifact
 from ..config import AppConfig
 from ..cuda import configure_cuda_dlls, select_device
+from ..evidence import EvidenceBundle, RawSpan, RawTiming, raw_number
 from ..execution import ExecutionPlan, report_ignored_options, resolve_execution_plan
+from ..media import AudioSource
 from ..types import TimedUnit, Transcript
 from .base import ASRAdapter, ProgressCallback, require_local_model
 
@@ -48,6 +52,14 @@ class FasterWhisperAdapter(ASRAdapter):
         )
 
     def transcribe(self, audio: Path, progress: ProgressCallback | None = None) -> Transcript:
+        transcript, _ = self._transcribe(audio)
+        return transcript
+
+    def transcribe_artifact(self, audio: AudioSource, progress: ProgressCallback | None = None) -> AcousticArtifact:
+        transcript, evidence = self._transcribe(audio.path)
+        return AcousticArtifact.from_result(audio, transcript, evidence, plan=self.plan, device=self.device)
+
+    def _transcribe(self, audio: Path) -> tuple[Transcript, EvidenceBundle]:
         common, vad, own = self.config.inference, self.config.vad, self.config.whisper
         segments, info = self.model.transcribe(
             str(audio),
@@ -76,20 +88,48 @@ class FasterWhisperAdapter(ASRAdapter):
         )
         units: list[TimedUnit] = []
         texts: list[str] = []
-        for segment in segments:
+        spans = []
+        links = []
+        language = getattr(info, "language", common.language)
+        for index, segment in enumerate(segments):
+            span_id = f"span-{index}"
+            raw_units = []
             if segment.text:
                 texts.append(segment.text.strip())
-            for word in segment.words or []:
+            for unit_index, word in enumerate(segment.words or []):
+                raw_id = f"{span_id}/timing-{unit_index}"
                 value = str(word.word or "")
-                if value.strip() and word.start is not None and word.end is not None and word.end > word.start:
-                    units.append(
-                        TimedUnit(
-                            value, round(word.start * 1000), round(word.end * 1000), getattr(word, "probability", None)
+                confidence = raw_number(getattr(word, "probability", None))
+                raw_units.append(RawTiming(raw_id, value, raw_number(word.start), raw_number(word.end), confidence))
+                if (
+                    value.strip()
+                    and word.start is not None
+                    and word.end is not None
+                    and isfinite(word.start * 1000)
+                    and isfinite(word.end * 1000)
+                    and word.end > word.start
+                ):
+                    start_ms, end_ms = round(word.start * 1000), round(word.end * 1000)
+                    if start_ms >= 0 and end_ms > start_ms:
+                        units.append(
+                            TimedUnit(value, start_ms, end_ms, confidence if isinstance(confidence, float) else None)
                         )
-                    )
-        return Transcript(
+                        links.append((raw_id,))
+            spans.append(
+                RawSpan(
+                    span_id,
+                    str(segment.text or ""),
+                    str(language or ""),
+                    "normalized-audio",
+                    "word",
+                    tuple(raw_units),
+                    start_s=raw_number(getattr(segment, "start", None)),
+                    end_s=raw_number(getattr(segment, "end", None)),
+                )
+            )
+        transcript = Transcript(
             self.name,
-            getattr(info, "language", common.language),
+            str(language or ""),
             "".join(texts),
             units,
             {
@@ -98,3 +138,4 @@ class FasterWhisperAdapter(ASRAdapter):
                 "alignment": "whisper-cross-attention",
             },
         )
+        return transcript, EvidenceBundle(tuple(spans), tuple(links))

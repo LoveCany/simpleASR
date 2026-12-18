@@ -177,6 +177,30 @@ def _fake_adapter():
     return adapter
 
 
+@pytest.mark.parametrize("strategy", ["fixed", "vad-guided"])
+def test_new_chunk_routes_preserve_offsets_and_bypass_legacy_splitter(strategy, monkeypatch) -> None:
+    adapter = _fake_adapter()
+    adapter.config.chunking.strategy = strategy
+    adapter.config.chunking.target_s = 1
+    adapter.config.chunking.search_s = 0.25
+    adapter.normalize_audios = lambda _: [np.zeros(32000, dtype=np.float32)]
+
+    def unexpected(**kwargs):
+        pytest.fail("new route must not invoke the legacy splitter")
+
+    adapter.split_audio_into_chunks = unexpected
+    monkeypatch.setattr(
+        "simpleasr.adapters.qwen.detect_speech",
+        lambda *args: SimpleNamespace(speech_ranges=lambda _: (SampleRange(0, 14000), SampleRange(18000, 32000))),
+    )
+    progress = []
+    transcript = adapter.transcribe("audio.wav", lambda *event: progress.append(event))
+    assert [(u.start_ms, u.end_ms) for u in transcript.units] == [(100, 900), (1100, 1900)]
+    assert transcript.metadata["chunk_strategy"] == strategy
+    assert transcript.metadata["chunk_offsets_s"] == [0.0, 1.0]
+    assert ("qwen-align", 1, 2, 1.0, 2.0) in progress
+
+
 @pytest.mark.parametrize("stage", ["planning", "asr", "switch", "align", "progress"])
 def test_staged_gpu_offloads_both_models_on_failure(stage) -> None:
     adapter = _fake_adapter()

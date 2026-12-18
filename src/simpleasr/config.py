@@ -48,6 +48,16 @@ class AlignmentConfig:
 
 
 @dataclass(slots=True)
+class ChunkingConfig:
+    strategy: str = "legacy-low-energy"
+    target_s: float = 30.0
+    search_s: float = 5.0
+    vad_threshold: float = 0.35
+    vad_min_silence_ms: int = 100
+    vad_speech_pad_ms: int = 40
+
+
+@dataclass(slots=True)
 class WhisperConfig:
     hallucination_silence_s: float | None = 2.0
     repetition_penalty: float = 1.05
@@ -88,6 +98,7 @@ class AppConfig:
     inference: InferenceConfig = field(default_factory=InferenceConfig)
     vad: VadConfig = field(default_factory=VadConfig)
     alignment: AlignmentConfig = field(default_factory=AlignmentConfig)
+    chunking: ChunkingConfig = field(default_factory=ChunkingConfig)
     whisper: WhisperConfig = field(default_factory=WhisperConfig)
     qwen: QwenConfig = field(default_factory=QwenConfig)
     subtitle: SubtitleConfig = field(default_factory=SubtitleConfig)
@@ -123,6 +134,7 @@ def load_config(path: Path | None) -> tuple[AppConfig, Path]:
         inference=_construct(InferenceConfig, raw.get("inference", {}), "inference"),
         vad=_construct(VadConfig, raw.get("vad", {}), "vad"),
         alignment=_construct(AlignmentConfig, raw.get("alignment", {}), "alignment"),
+        chunking=_construct(ChunkingConfig, raw.get("chunking", {}), "chunking"),
         whisper=_construct(WhisperConfig, raw.get("whisper", {}), "whisper"),
         qwen=_construct(QwenConfig, raw.get("qwen", {}), "qwen"),
         subtitle=_construct(SubtitleConfig, raw.get("subtitle", {}), "subtitle"),

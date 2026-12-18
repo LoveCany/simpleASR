@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import Callable
 
 from .chunking import ChunkPlan, PlannedChunk
+from .evidence import EvidenceBundle, RawSpan, RawTiming, raw_number
 from .types import ProgressCallback, TimedUnit
 
 
@@ -21,8 +23,8 @@ class LocalTimedUnit:
     """Unfiltered alignment evidence in model-input seconds."""
 
     text: str
-    start_s: float
-    end_s: float
+    start_s: float | None
+    end_s: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,12 +81,16 @@ def run_staged(
     return tuple(aligned)
 
 
-def assemble_legacy(results: tuple[AlignedSpan, ...]) -> tuple[str, str, list[TimedUnit]]:
+def project_legacy(
+    results: tuple[AlignedSpan, ...], sample_rate: int | None = None
+) -> tuple[str, str, list[TimedUnit], EvidenceBundle]:
     """Compatibility projection; raw local times are not corrected in this phase."""
     texts: list[str] = []
     languages: list[str] = []
     units: list[TimedUnit] = []
-    for result in results:
+    spans = []
+    links = []
+    for index, result in enumerate(results):
         span = result.recognized
         if span.text:
             texts.append(span.text)
@@ -92,11 +98,41 @@ def assemble_legacy(results: tuple[AlignedSpan, ...]) -> tuple[str, str, list[Ti
             languages.append(span.language)
         offset_s = span.chunk.legacy_offset_s
         window = span.chunk.window
-        if offset_s is None or window.padding_before or window.core != window.input_range:
-            raise ValueError("legacy assembly requires contiguous input and a legacy offset")
-        for item in result.units:
+        if window.padding_before or window.core != window.input_range:
+            raise ValueError("assembly requires contiguous input without leading padding")
+        if offset_s is None:
+            if sample_rate is None or sample_rate <= 0:
+                raise ValueError("source sample rate required for chunk assembly")
+            offset_s = window.input_range.start / sample_rate
+        span_id = f"span-{index}"
+        raw_units = []
+        for unit_index, item in enumerate(result.units):
+            raw_id = f"{span_id}/timing-{unit_index}"
+            raw_units.append(RawTiming(raw_id, item.text, raw_number(item.start_s), raw_number(item.end_s)))
+            if item.start_s is None or item.end_s is None:
+                continue
             start_s = item.start_s + offset_s
             end_s = item.end_s + offset_s
-            if item.text and end_s > start_s:
-                units.append(TimedUnit(item.text, round(start_s * 1000), round(end_s * 1000)))
-    return "".join(texts), "/".join(languages), units
+            if item.text and isfinite(start_s * 1000) and isfinite(end_s * 1000) and end_s > start_s:
+                start_ms, end_ms = round(start_s * 1000), round(end_s * 1000)
+                if start_ms >= 0 and end_ms > start_ms:
+                    units.append(TimedUnit(item.text, start_ms, end_ms))
+                    links.append((raw_id,))
+        spans.append(
+            RawSpan(
+                span_id,
+                span.text,
+                span.language,
+                "model-input",
+                "word",
+                tuple(raw_units),
+                window,
+                cut_reason=span.chunk.cut_reason,
+            )
+        )
+    return "".join(texts), "/".join(languages), units, EvidenceBundle(tuple(spans), tuple(links))
+
+
+def assemble_legacy(results: tuple[AlignedSpan, ...]) -> tuple[str, str, list[TimedUnit]]:
+    text, language, units, _ = project_legacy(results)
+    return text, language, units
