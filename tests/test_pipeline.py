@@ -5,6 +5,7 @@ from wave import open as open_wave
 from simpleasr import cli, media, pipeline
 from simpleasr.adapters.base import ASRAdapter
 from simpleasr.config import AppConfig
+from simpleasr.execution import resolve_execution_plan
 from simpleasr.review import load_review
 from simpleasr.types import Cue, TimedUnit, Transcript
 
@@ -42,7 +43,7 @@ def test_transcribe_pipeline_preserves_legacy_ass_and_review(tmp_path, monkeypat
 
     monkeypatch.setattr(media, "require_ffmpeg", lambda: "fake-ffmpeg")
     monkeypatch.setattr(media.subprocess, "run", fake_decode)
-    monkeypatch.setattr(pipeline, "create_adapter", lambda *_args: FakeAdapter())
+    monkeypatch.setattr(pipeline, "create_adapter_for_plan", lambda *_args: FakeAdapter())
     config = AppConfig()
 
     assert pipeline.transcribe_to_ass(source, output, config, tmp_path, review, callback) == (1, "cpu")
@@ -69,6 +70,10 @@ def test_cli_preserves_config_overrides_and_default_output(tmp_path, monkeypatch
         assert config.inference.device == "cpu"
         assert config.inference.language == "en"
         assert config.inference.context == ""
+        plan = resolve_execution_plan(config, base)
+        assert plan.capability.name == "faster-whisper-v3"
+        assert plan.requested_device == "cpu"
+        assert plan.language == "en"
         assert base == tmp_path
         assert review is None
         assert progress is cli.print_progress

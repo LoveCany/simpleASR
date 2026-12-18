@@ -1,8 +1,9 @@
 from pathlib import Path
 
-from .adapters import create_adapter
+from .adapters import create_adapter_for_plan
 from .adapters.base import ProgressCallback
 from .config import AppConfig
+from .execution import resolve_execution_plan
 from .media import open_media
 from .review import build_review, write_review
 from .subtitles import render_ass, transcript_to_cues
@@ -16,7 +17,9 @@ def transcribe_to_ass(
     review_json: Path | None = None,
     progress: ProgressCallback | None = None,
 ) -> tuple[int, str]:
-    adapter = create_adapter(config, config_base, progress)
+    plan = resolve_execution_plan(config, config_base)
+    adapter = create_adapter_for_plan(plan, progress)
+    config = plan.config
     with open_media(source) as media:
         audio = media.decode_audio()
         transcript = adapter.transcribe_audio(audio, progress)

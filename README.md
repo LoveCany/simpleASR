@@ -76,6 +76,15 @@ uv run --no-sync simpleasr transcribe input.mkv --engine qwen3-asr -o output-qwe
 
 Command-line values override `config.json`. Shared concepts such as `language`, `device`, `precision`, and `context` are mapped by each adapter. Whisper-specific decoding and VAD settings and Qwen-specific memory settings remain in their own configuration sections.
 
+Before loading a model, simpleASR resolves the selected engine's execution plan:
+required local model paths, supported language, active route and device/precision
+policy. Invalid active settings fail early. Non-default settings belonging to
+another engine (or to disabled native VAD) are reported as unused; their values
+remain in the JSON so switching engines does not require rewriting the config.
+Qwen's full ASR + ForcedAligner route requires an explicit supported alignment
+language. Actual device availability and hardware-specific precision support
+remain runtime checks.
+
 ## Qwen long-audio and GPU behavior
 
 Pure Qwen ASR accepts longer inputs, but it does not return the text boundaries needed to assign a full transcript safely to shorter alignment windows. simpleASR therefore uses the longest shared safe window for recognition and alignment:
@@ -164,6 +173,7 @@ source and exact normalized WAV sample metadata; a separate timeline contract
 distinguishes source, model input and synthetic padding. Qwen now validates its
 legacy chunk plan against the normalized asset and uses separate recognition,
 alignment and compatibility assembly stages. Staged CUDA execution attempts
-model offload on failure. The existing ASR routes,
+model offload on failure. A lightweight engine catalog and execution-plan resolver
+now validate the active route without importing backend packages. The existing ASR routes,
 FFmpeg normalization and subtitle behavior are unchanged. Original media PTS
 alignment is not yet established by this metadata.

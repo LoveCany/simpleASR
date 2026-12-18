@@ -1,47 +1,46 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from pathlib import Path
 
 from ..chunking import ChunkPlan, PlannedChunk, plan_legacy_chunks
-from ..config import AppConfig, resolve_path
+from ..config import AppConfig
 from ..cuda import select_device
+from ..execution import ExecutionPlan, report_ignored_options, resolve_execution_plan, validate_alignment_window
 from ..media import AudioSource
 from ..staged import LocalTimedUnit, RecognizedSpan, assemble_legacy, report, run_staged
 from ..timeline import AudioTimeline
 from ..types import Transcript
 from .base import ASRAdapter, ProgressCallback, require_local_model
 
-_LANGUAGES = {"ja": "Japanese", "en": "English", "zh": "Chinese", "ko": "Korean"}
-
 
 def _validate_window(target_s: float, search_s: float, hard_limit_s: float, energy_window_ms: float = 100.0) -> None:
-    if target_s <= 0:
-        raise ValueError("alignment.max_window_s must be positive")
-    if search_s < 0:
-        raise ValueError("alignment.boundary_search_s cannot be negative")
-    if energy_window_ms <= 0:
-        raise ValueError("alignment.energy_window_ms must be positive")
-    if target_s + search_s > hard_limit_s:
-        raise ValueError(
-            "alignment.max_window_s + alignment.boundary_search_s "
-            f"must not exceed the ForcedAligner limit ({hard_limit_s:g}s)"
-        )
+    validate_alignment_window(target_s, search_s, hard_limit_s, energy_window_ms)
 
 
 class Qwen3ASRAdapter(ASRAdapter):
     name = "qwen3-asr-1.7b"
 
-    def __init__(self, config: AppConfig, base: Path, progress: ProgressCallback | None = None) -> None:
-        if not config.alignment.enabled:
-            raise ValueError("Qwen3-ASR requires alignment.enabled=true for ASS timestamps")
-        asr_path, aligner_path = (
-            resolve_path(config.models.qwen3_asr, base),
-            resolve_path(config.models.qwen3_aligner, base),
-        )
-        require_local_model(asr_path, "Qwen3-ASR-1.7B")
-        require_local_model(aligner_path, "Qwen3-ForcedAligner-0.6B")
-        self.device = select_device(config.inference.device)
+    def __init__(
+        self, config: AppConfig | ExecutionPlan, base: Path | None = None, progress: ProgressCallback | None = None
+    ) -> None:
+        if isinstance(config, ExecutionPlan):
+            plan = config
+            if plan.capability.name != "qwen3-asr":
+                raise ValueError("Qwen adapter requires a Qwen execution plan")
+        else:
+            if base is None:
+                raise ValueError("configuration base path is required")
+            plan = resolve_execution_plan(replace(config, engine="qwen3-asr"), base)
+            report_ignored_options(plan)
+        if plan.language is None:
+            raise ValueError("Qwen execution plan requires a language")
+        config = plan.config
+        asr, aligner = plan.model("qwen3-asr"), plan.model("qwen3-aligner")
+        require_local_model(asr.path, asr.label)
+        require_local_model(aligner.path, aligner.label)
+        self.device = select_device(plan.requested_device)
         try:
             import torch
             from qwen_asr import Qwen3ASRModel
@@ -59,18 +58,12 @@ class Qwen3ASRAdapter(ASRAdapter):
             MAX_FORCE_ALIGN_INPUT_SECONDS,
             config.alignment.energy_window_ms,
         )
-        if self.device.startswith("cuda"):
-            dtype = (
-                torch.bfloat16
-                if config.inference.precision in {"auto", "bfloat16"}
-                else getattr(torch, config.inference.precision)
-            )
-            device_map = self.device
-        else:
-            dtype, device_map = torch.float32, "cpu"
+        dtype = getattr(torch, plan.precision_for(self.device))
+        device_map = self.device if self.device.startswith("cuda") else "cpu"
+        self.plan = plan
         self.config = config
         self.torch = torch
-        self.language = _LANGUAGES.get(config.inference.language, config.inference.language)
+        self.language = plan.language
         self.sample_rate = SAMPLE_RATE
         self.hard_limit_s = MAX_FORCE_ALIGN_INPUT_SECONDS
         self.normalize_audios = normalize_audios
@@ -78,12 +71,12 @@ class Qwen3ASRAdapter(ASRAdapter):
         aligner_device = "cpu" if config.qwen.staged_gpu and self.device.startswith("cuda") else device_map
         report(progress, "load-qwen-models", 0, 2)
         self.model = Qwen3ASRModel.from_pretrained(
-            str(asr_path),
+            str(asr.path),
             dtype=dtype,
             device_map=device_map,
             max_inference_batch_size=config.qwen.max_inference_batch_size,
             max_new_tokens=config.qwen.max_new_tokens,
-            forced_aligner=str(aligner_path),
+            forced_aligner=str(aligner.path),
             forced_aligner_kwargs={"dtype": dtype, "device_map": aligner_device},
             local_files_only=True,
         )

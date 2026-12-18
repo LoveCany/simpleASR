@@ -1,20 +1,22 @@
 from pathlib import Path
 
+from .engines import ENGINE_REGISTRY, MODEL_SPECS
+
 ENDPOINT = "https://huggingface.co"
-REPOSITORIES = {
-    "faster-whisper-v2": ("Systran/faster-whisper-large-v2", "faster-whisper-large-v2"),
-    "faster-whisper-v3": ("Systran/faster-whisper-large-v3", "faster-whisper-large-v3"),
-    "qwen3-asr": ("Qwen/Qwen3-ASR-1.7B", "Qwen3-ASR-1.7B"),
-    "qwen3-aligner": ("Qwen/Qwen3-ForcedAligner-0.6B", "Qwen3-ForcedAligner-0.6B"),
-}
+REPOSITORIES = {name: (spec.repository, spec.directory) for name, spec in MODEL_SPECS.items()}
 
 
 def download_models(root: Path, selection: str, revision: str = "main") -> list[Path]:
+    if selection == "all":
+        names = tuple(REPOSITORIES)
+    elif selection in ENGINE_REGISTRY:
+        names = ENGINE_REGISTRY[selection].models
+    elif selection in REPOSITORIES:
+        names = (selection,)
+    else:
+        raise ValueError(f"unsupported download selection: {selection}")
     from huggingface_hub import snapshot_download
 
-    names = list(REPOSITORIES) if selection == "all" else [selection]
-    if selection == "qwen3-asr":
-        names.append("qwen3-aligner")
     root.mkdir(parents=True, exist_ok=True)
     results = []
     for name in names:

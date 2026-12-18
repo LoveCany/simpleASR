@@ -5,20 +5,21 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
-ENGINE_NAMES = ("faster-whisper-v2", "faster-whisper-v3", "qwen3-asr")
+from .engines import ENGINE_NAMES as ENGINE_NAMES
+from .engines import MODEL_SPECS
 
 
 @dataclass(slots=True)
 class ModelConfig:
-    faster_whisper_v2: str = "models/faster-whisper-large-v2"
-    faster_whisper_v3: str = "models/faster-whisper-large-v3"
-    qwen3_asr: str = "models/Qwen3-ASR-1.7B"
-    qwen3_aligner: str = "models/Qwen3-ForcedAligner-0.6B"
+    faster_whisper_v2: str = f"models/{MODEL_SPECS['faster-whisper-v2'].directory}"
+    faster_whisper_v3: str = f"models/{MODEL_SPECS['faster-whisper-v3'].directory}"
+    qwen3_asr: str = f"models/{MODEL_SPECS['qwen3-asr'].directory}"
+    qwen3_aligner: str = f"models/{MODEL_SPECS['qwen3-aligner'].directory}"
 
 
 @dataclass(slots=True)
 class InferenceConfig:
-    language: str = "ja"
+    language: str | None = "ja"
     device: str = "auto"
     precision: str = "auto"
     context: str = ""
@@ -48,7 +49,7 @@ class AlignmentConfig:
 
 @dataclass(slots=True)
 class WhisperConfig:
-    hallucination_silence_s: float = 2.0
+    hallucination_silence_s: float | None = 2.0
     repetition_penalty: float = 1.05
     no_repeat_ngram_size: int = 0
 
@@ -128,9 +129,9 @@ def load_config(path: Path | None) -> tuple[AppConfig, Path]:
     )
     if config.engine not in ENGINE_NAMES:
         raise ValueError(f"engine must be one of: {', '.join(ENGINE_NAMES)}")
-    if config.qwen.max_inference_batch_size < 1:
+    if type(config.qwen.max_inference_batch_size) is not int or config.qwen.max_inference_batch_size < 1:
         raise ValueError("qwen.max_inference_batch_size must be at least 1")
-    if config.qwen.max_new_tokens < 1:
+    if type(config.qwen.max_new_tokens) is not int or config.qwen.max_new_tokens < 1:
         raise ValueError("qwen.max_new_tokens must be at least 1")
     if not isinstance(config.qwen.staged_gpu, bool):
         raise ValueError("qwen.staged_gpu must be true or false")

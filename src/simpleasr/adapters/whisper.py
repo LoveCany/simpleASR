@@ -1,20 +1,31 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
-from ..config import AppConfig, resolve_path
+from ..config import AppConfig
 from ..cuda import configure_cuda_dlls, select_device
+from ..execution import ExecutionPlan, report_ignored_options, resolve_execution_plan
 from ..types import TimedUnit, Transcript
 from .base import ASRAdapter, ProgressCallback, require_local_model
 
 
 class FasterWhisperAdapter(ASRAdapter):
-    def __init__(self, version: str, config: AppConfig, base: Path) -> None:
+    def __init__(self, version: str, config: AppConfig | ExecutionPlan, base: Path | None = None) -> None:
         self.name = f"faster-whisper-{version}"
-        value = config.models.faster_whisper_v2 if version == "v2" else config.models.faster_whisper_v3
-        model_path = resolve_path(value, base)
-        require_local_model(model_path, f"Whisper Large {version}")
-        self.device = select_device(config.inference.device)
+        if isinstance(config, ExecutionPlan):
+            plan = config
+            if plan.capability.name != self.name:
+                raise ValueError("Whisper adapter version does not match execution plan")
+        else:
+            if base is None:
+                raise ValueError("configuration base path is required")
+            plan = resolve_execution_plan(replace(config, engine=self.name), base)
+            report_ignored_options(plan)
+        config = plan.config
+        model = plan.model(self.name)
+        require_local_model(model.path, model.label)
+        self.device = select_device(plan.requested_device)
         if self.device.startswith("cuda"):
             configure_cuda_dlls()
         try:
@@ -23,14 +34,17 @@ class FasterWhisperAdapter(ASRAdapter):
             raise RuntimeError("faster-whisper is not installed") from exc
         if self.device.startswith("cuda"):
             index = int(self.device.split(":", 1)[1]) if ":" in self.device else 0
-            compute = "float16" if config.inference.precision == "auto" else config.inference.precision
             runtime = "cuda"
         else:
             index, runtime = 0, "cpu"
-            compute = "int8" if config.inference.precision == "auto" else config.inference.precision
+        self.plan = plan
         self.config = config
         self.model = WhisperModel(
-            str(model_path), device=runtime, device_index=index, compute_type=compute, local_files_only=True
+            str(model.path),
+            device=runtime,
+            device_index=index,
+            compute_type=plan.precision_for(self.device),
+            local_files_only=True,
         )
 
     def transcribe(self, audio: Path, progress: ProgressCallback | None = None) -> Transcript:
