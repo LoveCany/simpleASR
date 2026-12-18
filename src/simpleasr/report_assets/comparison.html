@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SimpleASR · Benchmark comparison</title>
+<style>__REPORT_STYLES__</style></head><body>
+<header><h1>Benchmark comparison</h1><p id="subtitle"></p></header>
+<nav><a href="#overview">Overview</a><a href="#qa">Review queue</a><a href="#diff">Text &amp; subtitles</a><a href="#timing">Timing</a><a href="#raw">Raw recognition</a></nav>
+<div class="player"><audio id="audio" controls preload="metadata" hidden></audio><span id="clip" class="clip muted"></span><button id="stop" hidden>Stop excerpt</button></div>
+<main>
+<section id="overview"><h2>Overview</h2><p class="muted">All runs share the normalized audio clock. Human-reference CER is shown only when a reference is provided.</p><div class="scroll"><table id="metrics"></table></div>
+<h3>Whole-file coverage</h3><p class="muted">Color intensity = fraction of each time bin covered. Click a position to inspect the closest subtitle group.</p><div class="heatwrap"><div class="heatlabels" id="heatlabels"></div><canvas id="heat" aria-label="Subtitle, VAD and disagreement coverage timeline"></canvas></div>
+<div class="legend"><span><i class="swatch" style="background:#2169bd"></i>Subtitle coverage</span><span><i class="swatch" style="background:#16835e"></i>VAD-estimated speech</span><span><i class="swatch" style="background:#e29741"></i>Coverage disagreement</span><span><i class="swatch" style="background:#26374c"></i>Chunk boundary</span></div>
+<details><summary>Inference parameters and source details</summary><div id="manifest" class="rawgrid"></div></details></section>
+<section id="qa"><h2>Review queue</h2><p class="muted">Heuristic candidates, not confirmed errors. Ranked by coverage gaps, low recognition density, raw timing QA and inter-run disagreement.</p><div class="controls"><label>Filter <select id="qfilter"><option value="all">All candidates</option><option value="coverage">Coverage / missing</option><option value="text">Text disagreement</option><option value="timing">Timing disagreement</option></select></label><span id="qcount" class="muted"></span></div><div class="scroll"><table id="queue"></table></div><div id="qpages" class="controls"></div></section>
+<section id="diff"><h2>Text &amp; subtitle comparison</h2><p class="muted">Connected overlapping cue groups align multiple cues without relying on subtitle numbers. Diff uses the first run as a comparison anchor, not ground truth.</p><div class="controls"><label>Mode <select id="mode"><option value="norm">Normalized timed text</option><option value="exact">Subtitle text and breaks</option></select></label><label><input type="checkbox" id="only" checked> Differences only</label><label>Search <input id="search" type="search" placeholder="Text in any run"></label><span id="dcount" class="muted"></span></div><div class="scroll"><table id="diffs" class="compare"></table></div><div id="dpages" class="controls"></div><p class="muted">Green = inserted text against anchor; struck red = text present only in anchor. Click Listen to hear the local interval ±2 seconds.</p></section>
+<section id="timing"><h2>Timing disagreement</h2><p class="muted">Cue groups use identical nonempty normalized text. Timed-unit statistics use exact-text ordered sequence anchors with matching granularity and midpoint distance at most 2.5 seconds; distant and uncertain matches are excluded. Neither measures true acoustic error. Percentiles are absolute differences; signed histogram buckets are &lt;−500, −500…−101, ±100, +101…+500, &gt;+500 ms.</p><div class="scroll"><table id="timings"></table></div></section>
+<section id="raw"><h2>Raw recognition text</h2><p class="muted">Full ASR text, including recognition that could not be mapped onto timed subtitles. This is not the normalized timed-text Diff above.</p><div id="rawtexts" class="rawgrid"></div></section>
+</main><script id="report" type="application/json">__REPORT_DATA__</script>
+<script>
+__REPORT_SCRIPT__
+</script></body></html>

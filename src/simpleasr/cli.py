@@ -45,6 +45,8 @@ def print_progress(
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from .benchmark import configure_parser
+
     parser = argparse.ArgumentParser(
         prog="simpleasr", description="Local Japanese ASR to translation-ready ASS subtitles"
     )
@@ -73,6 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
     render.add_argument("-o", "--output", type=Path, required=True)
     render.add_argument("-c", "--config", type=Path)
     commands.add_parser("doctor", help="check runtime dependencies")
+    configure_parser(commands.add_parser("benchmark", help="compare acoustic artifacts and create offline reports"))
     return parser
 
 
@@ -91,6 +94,10 @@ def doctor() -> int:
 
 
 def run(args: argparse.Namespace) -> int:
+    if args.command == "benchmark":
+        from .benchmark import run as run_benchmark
+
+        return run_benchmark(args)
     if args.command == "doctor":
         return doctor()
     if args.command == "download-models":

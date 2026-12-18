@@ -41,6 +41,9 @@ simpleasr = "simpleasr.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+simpleasr = ["report_assets/*.html", "report_assets/*.css", "report_assets/*.js"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"

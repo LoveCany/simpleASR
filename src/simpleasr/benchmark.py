@@ -142,9 +142,8 @@ def inspect_plans(source: Path, targets: list[float], search: float) -> dict:
         }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
+def configure_parser(parser: argparse.ArgumentParser) -> None:
+    commands = parser.add_subparsers(dest="benchmark_command", required=True)
     plans = commands.add_parser("plan", help="inspect candidate cuts without loading ASR weights")
     plans.add_argument("inputs", type=Path, nargs="+")
     plans.add_argument("--targets", type=float, nargs="+", default=[30, 60])
@@ -152,10 +151,15 @@ def main() -> None:
     compare = commands.add_parser("compare", help="summarize previously exported acoustic artifacts")
     compare.add_argument("inputs", type=Path, nargs="+")
     compare.add_argument("--reference", type=Path, help="human reference text for the same source")
+    compare.add_argument("--html", type=Path, help="write a static comparison report")
+    compare.add_argument("--media", type=Path, help="original input; attach normalized WAV and VAD diagnostics")
+    compare.add_argument("--reviews", type=Path, nargs="+", help="matching review JSONs in artifact order")
     for command in (plans, compare):
         command.add_argument("-o", "--output", type=Path)
-    args = parser.parse_args()
-    if args.command == "plan":
+
+
+def run(args: argparse.Namespace) -> int:
+    if args.benchmark_command == "plan":
         result = []
         for source in args.inputs:
             print(f"Planning {source.name}", flush=True)
@@ -163,18 +167,58 @@ def main() -> None:
     else:
         artifacts = [load_artifact(path) for path in args.inputs]
         if len({a.audio.audio_id for a in artifacts}) != 1:
-            parser.error("compare requires artifacts of the same normalized audio asset")
+            raise ValueError("compare requires artifacts of the same normalized audio asset")
         reference = args.reference.read_text(encoding="utf-8-sig") if args.reference else None
         result = [
             {"artifact": str(path), **summarize_artifact(artifact, reference)}
             for path, artifact in zip(args.inputs, artifacts, strict=True)
         ]
+        if args.media or args.reviews:
+            if not args.html:
+                raise ValueError("--media and --reviews require --html")
+        if args.html:
+            from .comparison import build_comparison, companion_review, load_run, prepare_audio, write_comparison_html
+
+            if args.html.suffix.lower() != ".html":
+                raise ValueError("--html must have an .html extension")
+            if args.reviews and len(args.reviews) != len(artifacts):
+                raise ValueError("--reviews must supply one review per artifact")
+            review_paths = args.reviews or [companion_review(p) for p in args.inputs]
+            protected = {p.resolve() for p in [*args.inputs, *review_paths, args.media, args.reference] if p}
+            audio_output = args.html.with_suffix(".audio.wav") if args.media else None
+            outputs = [p.resolve() for p in (args.html, audio_output, args.output) if p]
+            if len(set(outputs)) != len(outputs) or set(outputs) & protected:
+                raise ValueError("comparison output paths must be distinct from inputs and each other")
+            runs = [
+                load_run(p, a, r if args.reviews else None)
+                for p, a, r in zip(args.inputs, artifacts, review_paths, strict=True)
+            ]
+            if len(runs) < 2 or any(r.artifact.audio != runs[0].artifact.audio for r in runs):
+                raise ValueError("HTML compare requires at least two runs of the same normalized audio asset")
+            audio_url, speech = (
+                prepare_audio(args.media, artifacts[0].audio, audio_output) if args.media else (None, None)
+            )
+            report = build_comparison(runs, speech, reference)
+            write_comparison_html(args.html, report, audio_url)
+            print(f"Created {args.html} ({len(report['groups'])} groups, {len(report['anomalies'])} review candidates)")
+            if not args.output:
+                return 0
     payload = json.dumps(result, ensure_ascii=False, indent=2)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(payload, encoding="utf-8")
     else:
         print(payload)
+    return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    configure_parser(parser)
+    try:
+        raise SystemExit(run(parser.parse_args()))
+    except (ValueError, RuntimeError, OSError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

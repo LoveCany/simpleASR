@@ -161,6 +161,35 @@ rate using a human transcript of the same audio. Cut intersections with VAD
 speech are diagnostic only, and invalid timing counts do not measure actual
 timestamp error or text recall. Keep local sample media and results out of Git.
 
+### Offline comparison report
+
+Compare at least two acoustic artifacts of the **same original input** without
+rerunning the recognizer. The first artifact is the diff anchor, not a human reference.
+
+```powershell
+uv run --no-sync simpleasr benchmark compare legacy.acoustic.json fixed.acoustic.json vad.acoustic.json `
+  --html output/comparison.html --media input.mkv
+```
+
+Open `output/comparison.html` in a browser. The report includes coverage,
+chunk boundaries, a ranked review queue, normalized timed-text and subtitle
+diff modes, identical-text group-edge timing statistics, and raw recognition
+text. With `--media`, the same normalization path is used to verify the source,
+create an adjacent `.audio.wav` file, and compute a VAD diagnostic track.
+Click Listen for a local excerpt rather than playing the entire file.
+Without `--media` the report is still useful for static comparison.
+
+Matching sibling `*.review.json` documents are used for actual subtitle cues;
+use `--reviews` to specify other paths in the same order. If a review is absent,
+cues are reconstructed using default subtitle settings and clearly labeled.
+Review transcripts must match the acoustic artifact. Coverage, VAD, low-density
+and raw-timing QA flags are hypotheses for manual inspection, not ground truth.
+Timing statistics compare identical normalized text in overlapping groups, plus
+conservative timed-unit sequence matches near the same time. Neither is a
+ground-truth timestamp error, and unmatched or distant units are excluded.
+Keep the generated HTML and WAV together.
+Reports contain private transcript text and model metadata; do not commit them.
+
 Example progress output:
 
 ```text

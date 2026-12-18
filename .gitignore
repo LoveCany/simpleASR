@@ -28,6 +28,9 @@ dist/
 /*.ass
 /*.review.json
 *.acoustic.json
+*.comparison.html
+*-comparison.html
+*.audio.wav
 *.wav.tmp
 
 # Local development plans and architecture notes
