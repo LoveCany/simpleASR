@@ -3,16 +3,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from simpleasr.adapters.qwen import Qwen3ASRAdapter, _merge_chunk_results, _validate_window
+from simpleasr.adapters.qwen import Qwen3ASRAdapter, _validate_window
+from simpleasr.chunking import PlannedChunk
 from simpleasr.config import AppConfig
-
-
-def _result(text, language, *items):
-    return SimpleNamespace(
-        text=text,
-        language=language,
-        time_stamps=SimpleNamespace(items=list(items)),
-    )
+from simpleasr.staged import AlignedSpan, LocalTimedUnit, RecognizedSpan, assemble_legacy
+from simpleasr.timeline import AudioWindow, SampleRange
 
 
 def _item(text, start, end):
@@ -20,12 +15,16 @@ def _item(text, start, end):
 
 
 def test_chunk_timestamps_are_restored_to_absolute_timeline() -> None:
-    results = [
-        _result("前半。", "Japanese", _item("前半。", 1.0, 2.0)),
-        _result("後半。", "Japanese", _item("後半。", 0.25, 1.5)),
-    ]
-    text, language, units = _merge_chunk_results(results, [0.0, 174.75])
-    assert text == "前半。後半。"
+    def aligned(text, offset, start, end):
+        sample = round(offset * 16000)
+        span = SampleRange(sample, sample + 32000)
+        window = AudioWindow("audio", span, span)
+        chunk = PlannedChunk(window, np.zeros(32000), "test", offset)
+        return AlignedSpan(RecognizedSpan(chunk, text, "Japanese"), (LocalTimedUnit(text, start, end),))
+
+    results = (aligned("first", 0.0, 1.0, 2.0), aligned("second", 174.75, 0.25, 1.5))
+    text, language, units = assemble_legacy(results)
+    assert text == "firstsecond"
     assert language == "Japanese"
     assert [(u.start_ms, u.end_ms) for u in units] == [(1000, 2000), (175000, 176250)]
 
@@ -76,6 +75,7 @@ def test_qwen_runs_chunks_sequentially_with_staged_gpu_and_progress() -> None:
     adapter.config.qwen.staged_gpu = True
     adapter.language = "Japanese"
     adapter.sample_rate = 16000
+    adapter.hard_limit_s = 180.0
     adapter.model = _FakeQwen()
     adapter.torch = SimpleNamespace(cuda=SimpleNamespace(empty_cache=lambda: None))
     adapter.normalize_audios = lambda _: [np.zeros(32000, dtype=np.float32)]
@@ -97,3 +97,213 @@ def test_qwen_runs_chunks_sequentially_with_staged_gpu_and_progress() -> None:
     assert ("qwen-transcribe", 2, 2, 2.0, 2.0) in progress
     assert ("qwen-align", 1, 2, 1.0, 2.0) in progress
     assert ("qwen-align", 2, 2, 2.0, 2.0) in progress
+
+
+def test_qwen_recognizes_all_unequal_chunks_before_matching_alignment() -> None:
+    rate = 16000
+    waves = [np.full(12000, 0.1, dtype=np.float32), np.full(20000, 0.2, dtype=np.float32)]
+    original = np.concatenate(waves)
+    calls = []
+
+    class FakeAligner(_FakeAligner):
+        def align(self, audio, text, language):
+            index = self.calls
+            assert calls[:2] == ["recognize:0", "recognize:1"]
+            assert audio[0] is waves[index]
+            assert audio[1] == rate
+            assert text == f"chunk {index}"
+            assert language == "Japanese"
+            calls.append(f"align:{index}")
+            self.calls += 1
+            return [SimpleNamespace(items=[_item(text, 0.1, 0.5)])]
+
+    class FakeQwen(_FakeQwen):
+        def transcribe(self, **kwargs):
+            index = self.calls
+            assert kwargs["audio"][0] is waves[index]
+            assert kwargs["audio"][1] == rate
+            assert kwargs["context"] == "names"
+            assert kwargs["language"] == "Japanese"
+            assert kwargs["return_time_stamps"] is False
+            calls.append(f"recognize:{index}")
+            self.calls += 1
+            return [SimpleNamespace(text=f"chunk {index}", language="Japanese")]
+
+    adapter = Qwen3ASRAdapter.__new__(Qwen3ASRAdapter)
+    adapter.device = "cpu"
+    adapter.config = AppConfig()
+    adapter.config.inference.context = "names"
+    adapter.language = "Japanese"
+    adapter.sample_rate = rate
+    adapter.hard_limit_s = 180.0
+    adapter.model = FakeQwen()
+    adapter.model.forced_aligner = FakeAligner()
+    adapter.normalize_audios = lambda _: [original]
+
+    def split(**kwargs):
+        assert kwargs["wav"] is original
+        assert kwargs["sr"] == rate
+        assert kwargs["max_chunk_sec"] == 170.0
+        assert kwargs["search_expand_sec"] == 5.0
+        assert kwargs["min_window_ms"] == 100.0
+        return [(waves[0], 0.0), (waves[1], 0.75)]
+
+    adapter.split_audio_into_chunks = split
+    progress = []
+    transcript = adapter.transcribe("audio.wav", lambda *event: progress.append(event))
+    assert calls == ["recognize:0", "recognize:1", "align:0", "align:1"]
+    assert [(u.start_ms, u.end_ms) for u in transcript.units] == [(100, 500), (850, 1250)]
+    for stage in ("qwen-transcribe", "qwen-align"):
+        assert (stage, 1, 2, 0.75, 2.0) in progress
+        assert (stage, 2, 2, 2.0, 2.0) in progress
+
+
+class _FakeOOM(Exception):
+    pass
+
+
+def _fake_adapter():
+    adapter = Qwen3ASRAdapter.__new__(Qwen3ASRAdapter)
+    adapter.device = "cuda:0"
+    adapter.config = AppConfig()
+    adapter.language = "Japanese"
+    adapter.sample_rate = 16000
+    adapter.hard_limit_s = 180
+    adapter.torch = SimpleNamespace(cuda=SimpleNamespace(empty_cache=lambda: None, OutOfMemoryError=_FakeOOM))
+    adapter.model = _FakeQwen()
+    wave = np.zeros(16000, dtype=np.float32)
+    adapter.normalize_audios = lambda _: [wave]
+    adapter.split_audio_into_chunks = lambda **_: [(wave, 0.0)]
+    return adapter
+
+
+@pytest.mark.parametrize("stage", ["planning", "asr", "switch", "align", "progress"])
+def test_staged_gpu_offloads_both_models_on_failure(stage) -> None:
+    adapter = _fake_adapter()
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected failure")
+
+    def progress(name, *_args):
+        if stage == "progress" and name == "qwen-align":
+            fail()
+
+    if stage == "planning":
+        adapter.split_audio_into_chunks = fail
+    elif stage == "asr":
+        adapter.model.transcribe = fail
+    elif stage == "switch":
+        adapter._activate_aligner = fail
+    elif stage == "align":
+        adapter.model.forced_aligner.align = fail
+
+    with pytest.raises(RuntimeError, match="injected failure"):
+        adapter.transcribe("audio.wav", progress)
+
+    assert adapter.model.model.moves[-1] == "cpu"
+    assert adapter.model.forced_aligner.model.moves[-1] == "cpu"
+    if stage in {"planning", "asr", "switch"}:
+        assert adapter.model.forced_aligner.calls == 0
+
+
+@pytest.mark.parametrize("stage, label", [("asr", "transcription"), ("switch", "model switch"), ("align", "alignment")])
+def test_qwen_oom_keeps_actionable_error_and_releases_models(stage, label) -> None:
+    adapter = _fake_adapter()
+
+    def fail(*args, **kwargs):
+        raise _FakeOOM("out of memory")
+
+    if stage == "asr":
+        adapter.model.transcribe = fail
+    elif stage == "switch":
+        adapter._activate_aligner = fail
+    else:
+        adapter.model.forced_aligner.align = fail
+    with pytest.raises(RuntimeError, match=f"Qwen {label}") as exc:
+        adapter.transcribe("audio.wav")
+    assert isinstance(exc.value.__cause__, _FakeOOM)
+    assert adapter.model.model.moves[-1] == "cpu"
+    assert adapter.model.forced_aligner.model.moves[-1] == "cpu"
+
+
+def test_qwen_preserves_media_identity_and_rejects_mismatched_samples(tmp_path) -> None:
+    from simpleasr.media import AudioSource
+    from simpleasr.timeline import AudioTimeline
+
+    adapter = _fake_adapter()
+    path = tmp_path / "audio.wav"
+    audio = AudioSource("media", "normalized-audio", path, AudioTimeline(16000, 16000))
+    plan = adapter._plan(path, audio)
+    assert plan.audio_id == audio.audio_id
+    assert plan.chunks[0].window.audio_id == audio.audio_id
+    assert adapter.transcribe_audio(audio).metadata["chunk_count"] == 1
+    wrong = AudioSource("media", "wrong", path, AudioTimeline(16000, 16001))
+    calls = adapter.model.calls
+    with pytest.raises(ValueError, match="media audio timeline"):
+        adapter.transcribe_audio(wrong)
+    assert adapter.model.calls == calls
+
+
+def test_qwen_keeps_empty_recognition_but_skips_its_alignment() -> None:
+    adapter = _fake_adapter()
+    wave = np.zeros(16000, dtype=np.float32)
+    adapter.normalize_audios = lambda _: [np.zeros(32000, dtype=np.float32)]
+    adapter.split_audio_into_chunks = lambda **_: [(wave, 0.0), (wave, 1.0)]
+    values = iter([SimpleNamespace(text=" ", language="Japanese"), SimpleNamespace(text="word", language="Japanese")])
+    adapter.model.transcribe = lambda **_: [next(values)]
+    transcript = adapter.transcribe("audio.wav")
+    assert transcript.text == " word"
+    assert adapter.model.forced_aligner.calls == 1
+    assert [(u.start_ms, u.end_ms) for u in transcript.units] == [(1100, 1900)]
+
+
+def test_qwen_nonstaged_mode_does_not_move_models() -> None:
+    adapter = _fake_adapter()
+    adapter.config.qwen.staged_gpu = False
+    adapter.transcribe("audio.wav")
+    assert adapter.model.model.moves == []
+    assert adapter.model.forced_aligner.model.moves == []
+
+
+def test_qwen_cleanup_failure_does_not_hide_primary_exception() -> None:
+    adapter = _fake_adapter()
+
+    def fail_recognition(**_kwargs):
+        raise ValueError("primary failure")
+
+    def fail_offload(device):
+        if device == "cpu":
+            raise RuntimeError("failed to offload")
+
+    adapter.model.transcribe = fail_recognition
+    adapter.model.model.to = fail_offload
+    with pytest.raises(ValueError, match="primary failure"):
+        adapter.transcribe("audio.wav")
+    assert adapter.model.forced_aligner.model.moves[-1] == "cpu"
+
+
+def test_qwen_legacy_padding_is_excluded_from_progress_but_preserved_in_model_input() -> None:
+    adapter = _fake_adapter()
+    waveform = np.ones(16100, dtype=np.float32)
+    waves = [waveform[:16000], np.pad(waveform[16000:], (0, 7900))]
+    adapter.normalize_audios = lambda _: [waveform]
+    adapter.split_audio_into_chunks = lambda **_: [(waves[0], 0.0), (waves[1], 1.0)]
+    model_inputs = []
+
+    def recognize(**kwargs):
+        model_inputs.append(kwargs["audio"][0])
+        return [SimpleNamespace(text=f"word{len(model_inputs)}", language="Japanese")]
+
+    def align(audio, text, language):
+        model_inputs.append(audio[0])
+        return [SimpleNamespace(items=[_item(text, 0.0, 0.1)])]
+
+    adapter.model.transcribe = recognize
+    adapter.model.forced_aligner.align = align
+    progress = []
+    transcript = adapter.transcribe("audio.wav", lambda *event: progress.append(event))
+    assert all(actual is expected for actual, expected in zip(model_inputs, waves * 2, strict=True))
+    assert [(u.start_ms, u.end_ms) for u in transcript.units] == [(0, 100), (1000, 1100)]
+    assert transcript.metadata["chunk_offsets_s"] == [0.0, 1.0]
+    for stage in ("qwen-transcribe", "qwen-align"):
+        assert (stage, 2, 2, 16100 / 16000, 16100 / 16000) in progress

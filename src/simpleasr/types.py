@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Callable
+
+ProgressCallback = Callable[[str, int, int, float | None, float | None], None]
 
 
 @dataclass(frozen=True, slots=True)

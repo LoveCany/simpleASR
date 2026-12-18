@@ -2,16 +2,18 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Callable
 
+from ..media import AudioSource
+from ..types import ProgressCallback as ProgressCallback
 from ..types import Transcript
-
-ProgressCallback = Callable[[str, int, int, float | None, float | None], None]
 
 
 class ASRAdapter(ABC):
     name: str
     device: str
+
+    def transcribe_audio(self, audio: AudioSource, progress: ProgressCallback | None = None) -> Transcript:
+        return self.transcribe(audio.path, progress)
 
     @abstractmethod
     def transcribe(self, audio: Path, progress: ProgressCallback | None = None) -> Transcript: ...

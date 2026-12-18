@@ -1,42 +1,18 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import logging
 from pathlib import Path
 
+from ..chunking import ChunkPlan, PlannedChunk, plan_legacy_chunks
 from ..config import AppConfig, resolve_path
 from ..cuda import select_device
-from ..types import TimedUnit, Transcript
+from ..media import AudioSource
+from ..staged import LocalTimedUnit, RecognizedSpan, assemble_legacy, report, run_staged
+from ..timeline import AudioTimeline
+from ..types import Transcript
 from .base import ASRAdapter, ProgressCallback, require_local_model
 
 _LANGUAGES = {"ja": "Japanese", "en": "English", "zh": "Chinese", "ko": "Korean"}
-
-
-@dataclass(slots=True)
-class _ChunkResult:
-    text: str
-    language: str
-    time_stamps: object | None
-
-
-def _report(
-    progress: ProgressCallback | None,
-    stage: str,
-    current: int,
-    total: int,
-    processed_s: float | None = None,
-    total_s: float | None = None,
-) -> None:
-    if progress:
-        progress(stage, current, total, processed_s, total_s)
-
-
-def _processed_seconds(chunks, completed: int, total_s: float) -> float:
-    if completed <= 0:
-        return 0.0
-    if completed >= len(chunks):
-        return total_s
-    # The next chunk's absolute offset is the exact end of the completed range.
-    return min(float(chunks[completed][1]), total_s)
 
 
 def _validate_window(target_s: float, search_s: float, hard_limit_s: float, energy_window_ms: float = 100.0) -> None:
@@ -51,28 +27,6 @@ def _validate_window(target_s: float, search_s: float, hard_limit_s: float, ener
             "alignment.max_window_s + alignment.boundary_search_s "
             f"must not exceed the ForcedAligner limit ({hard_limit_s:g}s)"
         )
-
-
-def _items(alignment):
-    return getattr(alignment, "items", alignment) if alignment else ()
-
-
-def _merge_chunk_results(results, offsets_s: list[float]) -> tuple[str, str, list[TimedUnit]]:
-    texts: list[str] = []
-    languages: list[str] = []
-    units: list[TimedUnit] = []
-    for result, offset_s in zip(results, offsets_s, strict=True):
-        if result.text:
-            texts.append(str(result.text))
-        language = str(result.language or "")
-        if language and (not languages or languages[-1] != language):
-            languages.append(language)
-        for item in _items(result.time_stamps):
-            start_s = float(item.start_time) + offset_s
-            end_s = float(item.end_time) + offset_s
-            if str(item.text) and end_s > start_s:
-                units.append(TimedUnit(str(item.text), round(start_s * 1000), round(end_s * 1000)))
-    return "".join(texts), "/".join(languages), units
 
 
 class Qwen3ASRAdapter(ASRAdapter):
@@ -118,10 +72,11 @@ class Qwen3ASRAdapter(ASRAdapter):
         self.torch = torch
         self.language = _LANGUAGES.get(config.inference.language, config.inference.language)
         self.sample_rate = SAMPLE_RATE
+        self.hard_limit_s = MAX_FORCE_ALIGN_INPUT_SECONDS
         self.normalize_audios = normalize_audios
         self.split_audio_into_chunks = split_audio_into_chunks
         aligner_device = "cpu" if config.qwen.staged_gpu and self.device.startswith("cuda") else device_map
-        _report(progress, "load-qwen-models", 0, 2)
+        report(progress, "load-qwen-models", 0, 2)
         self.model = Qwen3ASRModel.from_pretrained(
             str(asr_path),
             dtype=dtype,
@@ -132,7 +87,7 @@ class Qwen3ASRAdapter(ASRAdapter):
             forced_aligner_kwargs={"dtype": dtype, "device_map": aligner_device},
             local_files_only=True,
         )
-        _report(progress, "load-qwen-models", 2, 2)
+        report(progress, "load-qwen-models", 2, 2)
 
     def _empty_cuda_cache(self) -> None:
         if self.device.startswith("cuda"):
@@ -159,10 +114,15 @@ class Qwen3ASRAdapter(ASRAdapter):
             self._empty_cuda_cache()
             self.model.forced_aligner.model.to(self.device)
 
-    def transcribe(self, audio: Path, progress: ProgressCallback | None = None) -> Transcript:
-        _report(progress, "split-audio", 0, 1)
+    def _plan(self, audio: Path, source: AudioSource | None) -> ChunkPlan:
         waveform = self.normalize_audios(str(audio))[0]
-        total_audio_s = len(waveform) / float(self.sample_rate)
+        timeline = AudioTimeline(self.sample_rate, len(waveform))
+        if source is not None and (
+            source.timeline.sample_rate != timeline.sample_rate or source.timeline.sample_count != timeline.sample_count
+        ):
+            raise ValueError("Qwen normalized waveform does not match media audio timeline")
+        # The path-only API has no media identity; this identifier is run-local.
+        audio_id = source.audio_id if source else f"normalized:{audio}"
         chunks = self.split_audio_into_chunks(
             wav=waveform,
             sr=self.sample_rate,
@@ -170,70 +130,83 @@ class Qwen3ASRAdapter(ASRAdapter):
             search_expand_sec=self.config.alignment.boundary_search_s,
             min_window_ms=self.config.alignment.energy_window_ms,
         )
-        _report(progress, "split-audio", 1, 1, total_audio_s, total_audio_s)
+        return plan_legacy_chunks(
+            audio_id, source.timeline if source else timeline, waveform, chunks, self.hard_limit_s
+        )
 
-        # Run both stages sequentially. Keeping the 1.7B ASR and 0.6B aligner on
-        # the GPU together wastes scarce VRAM even though they never execute together.
-        self._activate_asr()
-        raw_results = []
-        _report(progress, "qwen-transcribe", 0, len(chunks), 0.0, total_audio_s)
-        for index, (wave, _) in enumerate(chunks, 1):
-            try:
-                raw_results.append(
-                    self.model.transcribe(
-                        audio=(wave, self.sample_rate),
-                        context=self.config.inference.context,
-                        language=self.language,
-                        return_time_stamps=False,
-                    )[0]
-                )
-            except self.torch.cuda.OutOfMemoryError as exc:
-                self._raise_oom("transcription", exc)
-            self._empty_cuda_cache()
-            _report(
-                progress,
-                "qwen-transcribe",
-                index,
-                len(chunks),
-                _processed_seconds(chunks, index, total_audio_s),
-                total_audio_s,
-            )
+    def _recognize(self, chunk: PlannedChunk) -> tuple[str, str]:
+        try:
+            raw = self.model.transcribe(
+                audio=(chunk.waveform, self.sample_rate),
+                context=self.config.inference.context,
+                language=self.language,
+                return_time_stamps=False,
+            )[0]
+        except self.torch.cuda.OutOfMemoryError as exc:
+            self._raise_oom("transcription", exc)
+        return str(raw.text or ""), str(raw.language or self.language)
 
+    def _align(self, span: RecognizedSpan) -> tuple[LocalTimedUnit, ...]:
+        try:
+            alignment = self.model.forced_aligner.align(
+                audio=(span.chunk.waveform, self.sample_rate),
+                text=span.text,
+                language=span.language,
+            )[0]
+        except self.torch.cuda.OutOfMemoryError as exc:
+            self._raise_oom("alignment", exc)
+        items = getattr(alignment, "items", alignment) if alignment else ()
+        return tuple(LocalTimedUnit(str(item.text), float(item.start_time), float(item.end_time)) for item in items)
+
+    def _switch_to_alignment(self) -> None:
         try:
             self._activate_aligner()
         except self.torch.cuda.OutOfMemoryError as exc:
             self._raise_oom("model switch", exc)
-        results: list[_ChunkResult] = []
-        _report(progress, "qwen-align", 0, len(chunks), 0.0, total_audio_s)
-        for index, ((wave, _), raw) in enumerate(zip(chunks, raw_results, strict=True), 1):
-            text = str(raw.text or "")
-            language = str(raw.language or self.language)
-            alignment = None
-            if text.strip():
-                try:
-                    alignment = self.model.forced_aligner.align(
-                        audio=(wave, self.sample_rate),
-                        text=text,
-                        language=language,
-                    )[0]
-                except self.torch.cuda.OutOfMemoryError as exc:
-                    self._raise_oom("alignment", exc)
-            results.append(_ChunkResult(text, language, alignment))
-            self._empty_cuda_cache()
-            _report(
-                progress,
-                "qwen-align",
-                index,
-                len(chunks),
-                _processed_seconds(chunks, index, total_audio_s),
-                total_audio_s,
-            )
 
+    def _release_after_failure(self) -> None:
+        # Attempt both moves even if one fails. Do not mask the original exception.
         if self.config.qwen.staged_gpu and self.device.startswith("cuda"):
-            self.model.forced_aligner.model.to("cpu")
-            self._empty_cuda_cache()
-        offsets_s = [float(offset) for _, offset in chunks]
-        text, language, units = _merge_chunk_results(results, offsets_s)
+            for model in (self.model.model, self.model.forced_aligner.model):
+                try:
+                    model.to("cpu")
+                except Exception:
+                    logging.getLogger(__name__).exception("Could not offload Qwen model after failure")
+            try:
+                self._empty_cuda_cache()
+            except Exception:
+                logging.getLogger(__name__).exception("Could not clear Qwen CUDA cache after failure")
+
+    def transcribe_audio(self, audio: AudioSource, progress: ProgressCallback | None = None) -> Transcript:
+        return self._transcribe(audio.path, progress, audio)
+
+    def transcribe(self, audio: Path, progress: ProgressCallback | None = None) -> Transcript:
+        return self._transcribe(audio, progress, None)
+
+    def _transcribe(self, audio: Path, progress: ProgressCallback | None, source: AudioSource | None) -> Transcript:
+        try:
+            report(progress, "split-audio", 0, 1)
+            plan = self._plan(audio, source)
+            total_audio_s = float(plan.timeline.duration_s)
+            report(progress, "split-audio", 1, 1, total_audio_s, total_audio_s)
+            results = run_staged(
+                plan,
+                activate_recognition=self._activate_asr,
+                recognize=self._recognize,
+                activate_alignment=self._switch_to_alignment,
+                align=self._align,
+                after_chunk=self._empty_cuda_cache,
+                progress=progress,
+                stage_prefix="qwen",
+            )
+            if self.config.qwen.staged_gpu and self.device.startswith("cuda"):
+                self.model.forced_aligner.model.to("cpu")
+                self._empty_cuda_cache()
+        except BaseException:
+            self._release_after_failure()
+            raise
+
+        text, language, units = assemble_legacy(results)
         if not units:
             raise RuntimeError("Qwen3 ForcedAligner returned no timestamps")
         return Transcript(
@@ -244,8 +217,8 @@ class Qwen3ASRAdapter(ASRAdapter):
             {
                 "alignment": "Qwen3-ForcedAligner-0.6B",
                 "chunk_strategy": "low-energy/no-overlap/no-gap",
-                "chunk_count": len(chunks),
-                "chunk_offsets_s": offsets_s,
+                "chunk_count": len(plan.chunks),
+                "chunk_offsets_s": [chunk.legacy_offset_s for chunk in plan.chunks],
                 "target_window_s": self.config.alignment.max_window_s,
                 "inference_batch_size": self.config.qwen.max_inference_batch_size,
                 "staged_gpu": self.config.qwen.staged_gpu,

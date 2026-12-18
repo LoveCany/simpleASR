@@ -157,3 +157,13 @@ Keep `max_inference_batch_size` at `1` and `staged_gpu` enabled. Reduce `alignme
 ## Development
 
 Repository architecture, dependency policy, test commands, formatting rules, and release checks are documented in [AGENTS.md](AGENTS.md).
+
+The [architecture roadmap](ARCHITECTURE.md) and [development TODO](TODO.md) describe
+the incremental foundation and planned features. Media contexts retain the original
+source and exact normalized WAV sample metadata; a separate timeline contract
+distinguishes source, model input and synthetic padding. Qwen now validates its
+legacy chunk plan against the normalized asset and uses separate recognition,
+alignment and compatibility assembly stages. Staged CUDA execution attempts
+model offload on failure. The existing ASR routes,
+FFmpeg normalization and subtitle behavior are unchanged. Original media PTS
+alignment is not yet established by this metadata.

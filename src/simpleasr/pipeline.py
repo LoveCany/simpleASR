@@ -3,7 +3,7 @@ from pathlib import Path
 from .adapters import create_adapter
 from .adapters.base import ProgressCallback
 from .config import AppConfig
-from .media import normalized_audio
+from .media import open_media
 from .review import build_review, write_review
 from .subtitles import render_ass, transcript_to_cues
 
@@ -17,8 +17,9 @@ def transcribe_to_ass(
     progress: ProgressCallback | None = None,
 ) -> tuple[int, str]:
     adapter = create_adapter(config, config_base, progress)
-    with normalized_audio(source.resolve()) as audio:
-        transcript = adapter.transcribe(audio, progress)
+    with open_media(source) as media:
+        audio = media.decode_audio()
+        transcript = adapter.transcribe_audio(audio, progress)
     cues = transcript_to_cues(transcript, config.subtitle)
     if review_json:
         write_review(review_json, build_review(source, transcript, cues, config.subtitle))
