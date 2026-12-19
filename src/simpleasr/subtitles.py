@@ -67,7 +67,35 @@ _PARTICLE_ENDS = (
 _CONNECTIVES = ("そして", "しかし", "ただし", "また", "だから", "それで", "ところが", "一方", "なお", "つまり")
 
 
+_CLOSING_PUNCT = ")]｝〕〉》」』】〙〗〟’”\"'"
 _SHORT_REPLIES = {"はい", "うん", "ええ", "あれ", "えっ", "そう", "いや", "ありがとう", "ごめん"}
+_ISOLATED_REPLIES = frozenset(
+    {
+        "はい",
+        "うん",
+        "ええ",
+        "えっ",
+        "いいえ",
+        "ありがとう",
+        "ありがとうございます",
+        "ありがとうございました",
+        "ごめん",
+        "ごめんなさい",
+    }
+)
+_FINITE_TURN_ENDS = (
+    "ですか",
+    "ますか",
+    "でしたか",
+    "ましたか",
+    "でしょうか",
+    "です",
+    "ます",
+    "でした",
+    "ました",
+    "ません",
+    "でしょう",
+)
 _CONTINUATIONS = {"か", "ね", "よ", "の", "が", "を", "に", "は", "と", "も", "へ", "で", "って"}
 
 
@@ -195,6 +223,35 @@ def transcript_to_cues(transcript: Transcript, config: SubtitleConfig) -> list[C
     return _consolidate_short_cues(normalized, units, config)
 
 
+def _ends_strong_sentence(text: str) -> bool:
+    stripped = text.rstrip(_CLOSING_PUNCT)
+    return bool(stripped) and stripped[-1] in _STRONG
+
+
+def _is_reply_continuation(left_text: str, right_text: str, continuation: bool) -> bool:
+    if continuation:
+        return True
+    if left_text == "ありがとう" and right_text.startswith("ござい"):
+        return True
+    if left_text == "ごめん" and right_text.startswith(("なさい", "ください")):
+        return True
+    if left_text in {"ありがとう", "ごめん"} and right_text.rstrip("。！？!?") in {"な", "なあ"}:
+        return True
+    return False
+
+
+def _is_turn_boundary(left_text: str, right_text: str, continuation: bool) -> bool:
+    if _ends_strong_sentence(left_text):
+        return True
+    left_reply = left_text.lstrip("".join(_NO_LINE_END) + "\"'").rstrip(_CLOSING_PUNCT)
+    right_reply = right_text.lstrip("".join(_NO_LINE_END) + "\"'").rstrip(_CLOSING_PUNCT).rstrip("。！？!?、，,")
+    if left_reply in _ISOLATED_REPLIES and not _is_reply_continuation(left_reply, right_text, continuation):
+        return True
+    if right_reply in _ISOLATED_REPLIES and left_text.rstrip(_CLOSING_PUNCT).endswith(_FINITE_TURN_ENDS):
+        return True
+    return False
+
+
 def _try_merge_pair(
     left: Cue,
     right: Cue,
@@ -225,9 +282,11 @@ def _try_merge_pair(
     merged_text = clean_text("".join(units[uid].text for uid in merged_unit_ids))
     if not merged_text or len(merged_text) > config.max_chars_per_cue:
         return None
-    linguistic = _linguistic_score(left.text, right.text)
     following = right_first.text.strip()
     continuation = following in _CONTINUATIONS or following.startswith(("から", "けど", "けれど", "ので"))
+    if _is_turn_boundary(left.text, right.text, continuation):
+        return None
+    linguistic = _linguistic_score(left.text, right.text)
     break_cost = linguistic - 900 if continuation and linguistic < 1000 else linguistic
     gap_ms = max(0, raw_gap_ms)
     key = (

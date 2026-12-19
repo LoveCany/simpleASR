@@ -234,7 +234,7 @@ The most useful settings are:
 - `pause_break_ms` and `soft_pause_ms`
 - `min_cue_ms` and `max_cue_ms`
 
-An experimental `short_cue_merge_ms` setting (integer milliseconds, default `0` to disable) optionally consolidates display cues shorter than the threshold into a single adjacent compatible cue using existing cue boundaries when real inter-unit silence does not exceed `soft_pause_ms` and the merged cue stays within `min_cue_ms`, `max_cue_ms`, and `max_chars_per_cue`.
+An experimental `short_cue_merge_ms` setting (integer milliseconds, default `0` to disable) optionally consolidates display cues shorter than the threshold into a single adjacent compatible cue using existing cue boundaries when real inter-unit silence does not exceed `soft_pause_ms` and the merged cue stays within `min_cue_ms`, `max_cue_ms`, and `max_chars_per_cue`. Strong sentence endings and likely independent replies take precedence over consolidation. Short cues can remain when no compatible neighbor exists. These textual safeguards do not establish speaker identity.
 
 ## External AI review
 
