@@ -64,8 +64,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     transcribe.add_argument("--chunk-target-s", type=float, help="target seconds for fixed or VAD chunking")
     transcribe.add_argument("--chunk-search-s", type=float, help="VAD boundary search radius in seconds")
+    transcribe.add_argument("--preferred-pause-ms", type=int, help="experimental VAD long-pause preference; 0 disables")
     transcribe.add_argument("--review-json", type=Path, help="export AI-editable transcript/cue document")
     transcribe.add_argument("--acoustic-json", type=Path, help="export raw and effective acoustic evidence")
+    transcribe.add_argument(
+        "--refine", action="store_true", help="experimental punctuation and acoustic-edge refinement"
+    )
+    refine = commands.add_parser("refine-artifact", help="replay refinement on existing acoustic evidence")
+    refine.add_argument("input", type=Path, help="original acoustic JSON")
+    refine.add_argument("--media", type=Path, required=True, help="original source media")
+    refine.add_argument("--acoustic-json", type=Path, required=True)
+    refine.add_argument("--review-json", type=Path)
+    refine.add_argument("-o", "--output", type=Path, required=True)
+    refine.add_argument("-c", "--config", type=Path)
     download = commands.add_parser("download-models", help="download complete Hugging Face snapshots")
     download.add_argument("--engine", choices=(*REPOSITORIES.keys(), "all"), required=True)
     download.add_argument("--dir", type=Path, default=Path("models"))
@@ -105,6 +116,16 @@ def run(args: argparse.Namespace) -> int:
             print(f"Downloaded: {path}")
         return 0
     config, base = load_config(getattr(args, "config", None))
+    if args.command == "refine-artifact":
+        from .pipeline import replay_refinement
+
+        if (args.config or Path("config.json")).resolve() in {
+            p.resolve() for p in (args.output, args.acoustic_json, args.review_json) if p
+        }:
+            raise ValueError("refinement outputs must not overwrite configuration")
+        count = replay_refinement(args.input, args.media, args.output, args.acoustic_json, config, args.review_json)
+        print(f"Created {args.output} ({count} cues; replayed refinement)")
+        return 0
     if args.command == "render-review":
         cues, title = load_review(args.input.resolve())
         output = args.output.resolve()
@@ -126,10 +147,14 @@ def run(args: argparse.Namespace) -> int:
         config.chunking.target_s = args.chunk_target_s
     if args.chunk_search_s is not None:
         config.chunking.search_s = args.chunk_search_s
+    if args.preferred_pause_ms is not None:
+        config.chunking.preferred_pause_ms = args.preferred_pause_ms
     output = (args.output or args.input.with_suffix(".ass")).resolve()
     if args.acoustic_json and args.acoustic_json.resolve() == (args.config or Path("config.json")).resolve():
         raise ValueError("acoustic JSON must not overwrite the configuration file")
     artifact_options = {"acoustic_json": args.acoustic_json.resolve()} if args.acoustic_json else {}
+    if args.refine:
+        artifact_options["refine"] = True
     count, device = transcribe_to_ass(
         args.input,
         output,

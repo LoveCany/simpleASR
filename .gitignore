@@ -37,6 +37,7 @@ dist/
 /TODO.md
 /ARCHITECTURE.md
 /STRUCTURE.md
+/SESSION_HANDOFF.md
 
 # Environment files and logs
 .env

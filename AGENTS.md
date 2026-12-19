@@ -56,6 +56,43 @@ Keep engine-specific behavior inside adapters. Downstream subtitle and review co
 - Add or update tests for adapter parameter mapping, timestamp offsets, progress reporting, subtitle boundaries, and review-schema validation when those areas change.
 - Use fake model objects for unit tests. Real GPU/model checks are optional integration verification and must not become normal test requirements.
 
+## Algorithm improvement and review gates
+
+Work in small, independently verifiable changes. Before implementing an algorithm
+change, identify the failure case, unchanged baseline, test inputs, expected
+improvement, regression metrics, and architectural invariants. Keep baseline
+artifacts and configurations available for replay; do not overwrite them.
+
+For each improvement, complete both review gates before starting the next:
+
+1. **Implementation and tests:** implement the smallest coherent change and add
+   regression/contract tests (including failure paths). Run lint, format and tests.
+2. **Independent code review:** when subagents are available, assign a read-only
+   reviewer who did not implement the change. Check contracts, correctness,
+   boundaries, resource lifetime, configuration, error handling and tests.
+   Report concrete findings with severity and file/line references.
+3. **Independent behavior review:** assign a separate reviewer to inspect the
+   same-input baseline and new outputs, using benchmark artifacts and actual
+   sample inference/replay where appropriate. Specify unchanged parameters,
+   scope, omissions, timestamp/subtitle behavior, runtime if measured, and
+   any regressions. Avoid simultaneous heavyweight GPU inference; the lead
+   coordinates GPU runs. Clearly distinguish proxy metrics from human truth.
+4. **Close the loop:** the lead triages both reviews, resolves blocking findings,
+   adds regression tests, and reruns the affected checks and comparisons. If the
+   change has no verified improvement, keep it opt-in/candidate-only, or reject
+   it; do not promote a new default based solely on heuristic metrics. Record
+   evidence, limitations, unresolved risks and next action in the local roadmap.
+
+The lead owns the final decision and integration. Review agents must not edit
+the same files as implementers or launch GPU jobs without coordination. If an
+independent reviewer or real-model verification is unavailable, explicitly
+record that limitation instead of treating the review as passed. For the ongoing
+Codex–AGY development workflow, the owner authorizes committing and pushing
+each independently reviewed round. Summarize the changes and evidence before
+publishing. Keep experimental candidates disabled until validated, and exclude
+private samples, local reports, session handoffs, and credentials from commits.
+Codex owns Git operations; AGY implements and tests within the assigned scope.
+
 Before handing off a change, run:
 
 ```powershell

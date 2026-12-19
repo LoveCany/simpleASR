@@ -274,6 +274,23 @@ def build_comparison(
                 )
     speech_bins = coverage_bins(speech, duration, bin_ms) if speech is not None else None
     for run in runs:
+        refinement = run.artifact.to_transcript().metadata.get("refinement")
+        if isinstance(refinement, dict) and isinstance(refinement.get("unresolved"), list):
+            for item in refinement["unresolved"]:
+                if not isinstance(item, dict):
+                    continue
+                start, end = item.get("start_ms"), item.get("end_ms")
+                if type(start) is int and type(end) is int and 0 <= start < end <= duration:
+                    anomalies.append(
+                        {
+                            "start": start,
+                            "end": end,
+                            "group": None,
+                            "priority": 115,
+                            "label": "Refinement needs review",
+                            "detail": f"{run.label}: {item.get('kind', 'unresolved')}",
+                        }
+                    )
         invalid = {issue.target for issue in run.artifact.issues if issue.code == "unprojected-timing"}
         rate = run.artifact.audio.timeline.sample_rate
         for span in run.artifact.raw_spans or ():

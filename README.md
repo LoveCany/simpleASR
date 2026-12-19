@@ -138,7 +138,8 @@ Equivalent optional config section (does not affect Faster Whisper's native VAD)
   "search_s": 5.0,
   "vad_threshold": 0.35,
   "vad_min_silence_ms": 100,
-  "vad_speech_pad_ms": 40
+  "vad_speech_pad_ms": 40,
+  "preferred_pause_ms": 350
 }
 ```
 
@@ -146,6 +147,31 @@ For the new strategies, reduce `chunking.target_s` if memory is insufficient;
 `alignment.max_window_s` and its search settings only control the legacy route.
 For VAD-guided planning, target plus search must fit the aligner hard limit.
 VAD tuning is experimental and does not itself refine final word timestamps.
+The optional long-pause preference (for example `--preferred-pause-ms 350`)
+prefers wider pauses within the search window; this is not sentence recognition.
+The default remains zero (nearest-gap planner) until validated against human
+references. The example configuration above enables the experimental preference.
+
+### Experimental acoustic refinement
+
+Add `--refine` to transcribe, or replay the same postprocessing against existing
+acoustic JSON without loading Qwen or Whisper:
+
+```powershell
+uv run --no-sync simpleasr refine-artifact output.acoustic.json --media input.mkv `
+  --acoustic-json output-refined.acoustic.json --review-json output-refined.review.json `
+  -o output-refined.ass
+```
+
+The pass restores source punctuation only at exact aligned-token boundaries,
+avoids trusting punctuation at a short computational chunk boundary, and trims
+word edges only when independent low-padding VAD and 10 ms RMS evidence agree.
+Shifts of 100–350 ms are allowed; ambiguous interior silence and larger shifts
+are flagged rather than guessed. Raw recognition/timing units and effective IDs
+are preserved. Subtitle segmentation uses restored punctuation, clause semantics,
+and VAD-supported pauses, without requiring a subtitle break at every ASR chunk.
+Zero-duration or missing words still require selective recognition/alignment
+recovery; the refinement is opt-in until manually validated.
 
 To compare plans without loading ASR weights or compare exported acoustic artifacts:
 
@@ -207,6 +233,8 @@ The most useful settings are:
 - `max_chars_per_line` and `max_lines`
 - `pause_break_ms` and `soft_pause_ms`
 - `min_cue_ms` and `max_cue_ms`
+
+An experimental `short_cue_merge_ms` setting (integer milliseconds, default `0` to disable) optionally consolidates display cues shorter than the threshold into a single adjacent compatible cue using existing cue boundaries when real inter-unit silence does not exceed `soft_pause_ms` and the merged cue stays within `min_cue_ms`, `max_cue_ms`, and `max_chars_per_cue`.
 
 ## External AI review
 

@@ -50,6 +50,16 @@ def summarize_artifact(artifact: AcousticArtifact, reference: str | None = None)
     issues = Counter(issue.code for issue in artifact.issues)
     unprojected = issues["unprojected-timing"]
     text = normalized_text(artifact.text)
+    refinement = artifact.to_transcript().metadata.get("refinement")
+    refinement_counts = None
+    if isinstance(refinement, dict):
+        refinement_counts = {}
+        for key in ("changes", "unresolved"):
+            entries = refinement.get(key)
+            if isinstance(entries, list):
+                refinement_counts[key] = dict(
+                    Counter(c["kind"] for c in entries if isinstance(c, dict) and isinstance(c.get("kind"), str))
+                )
     reference_count = None
     cer = None
     if reference is not None:
@@ -79,6 +89,7 @@ def summarize_artifact(artifact: AcousticArtifact, reference: str | None = None)
             for span in raw
         ],
         "issues": dict(issues),
+        "refinement": refinement_counts,
         "reference_chars": reference_count,
         "cer": cer,
     }
@@ -102,7 +113,7 @@ def summarize_plan(plan: ChunkPlan, speech: tuple[SampleRange, ...]) -> dict:
     }
 
 
-def inspect_plans(source: Path, targets: list[float], search: float) -> dict:
+def inspect_plans(source: Path, targets: list[float], search: float, preferred_pause_ms: int = 0) -> dict:
     from qwen_asr.inference.utils import MAX_FORCE_ALIGN_INPUT_SECONDS, normalize_audios, split_audio_into_chunks
 
     with open_media(source) as media:
@@ -127,6 +138,7 @@ def inspect_plans(source: Path, targets: list[float], search: float) -> dict:
                     search_s=search if strategy == "vad-guided" else 0,
                     hard_limit_s=MAX_FORCE_ALIGN_INPUT_SECONDS,
                     speech_ranges=speech if strategy == "vad-guided" else None,
+                    preferred_pause_ms=preferred_pause_ms if strategy == "vad-guided" else 0,
                 )
                 plans[f"{strategy}-{target:g}"] = summarize_plan(plan, speech)
         return {
@@ -138,6 +150,7 @@ def inspect_plans(source: Path, targets: list[float], search: float) -> dict:
             "vad_estimated_speech_share": sum(span.count for span in speech) / audio.timeline.sample_count,
             "vad_policy": {"threshold": 0.35, "min_speech_ms": 0, "min_silence_ms": 100, "speech_pad_ms": 40},
             "search_s": search,
+            "preferred_pause_ms": preferred_pause_ms,
             "plans": plans,
         }
 
@@ -148,6 +161,7 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
     plans.add_argument("inputs", type=Path, nargs="+")
     plans.add_argument("--targets", type=float, nargs="+", default=[30, 60])
     plans.add_argument("--search-s", type=float, default=5)
+    plans.add_argument("--preferred-pause-ms", type=int, default=0)
     compare = commands.add_parser("compare", help="summarize previously exported acoustic artifacts")
     compare.add_argument("inputs", type=Path, nargs="+")
     compare.add_argument("--reference", type=Path, help="human reference text for the same source")
@@ -163,7 +177,7 @@ def run(args: argparse.Namespace) -> int:
         result = []
         for source in args.inputs:
             print(f"Planning {source.name}", flush=True)
-            result.append(inspect_plans(source, args.targets, args.search_s))
+            result.append(inspect_plans(source, args.targets, args.search_s, args.preferred_pause_ms))
     else:
         artifacts = [load_artifact(path) for path in args.inputs]
         if len({a.audio.audio_id for a in artifacts}) != 1:

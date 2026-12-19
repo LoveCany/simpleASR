@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from typing import Iterable
 
 from .config import SubtitleConfig
@@ -13,6 +14,15 @@ _WEAK = set("、，,；;：:")
 _NO_LINE_START = set("、。，．！？!?：；)]｝〕〉》」』】〙〗〟’”ァィゥェォッャュョヮヵヶー〜…")
 _NO_LINE_END = set("([｛〔〈《「『【〘〖〝‘“")
 _CLAUSE_ENDS = (
+    "ですからね",
+    "でしたか",
+    "ましたか",
+    "ですか",
+    "ますか",
+    "ですね",
+    "ますね",
+    "ですよ",
+    "ますよ",
     "ではありません",
     "かもしれません",
     "ということです",
@@ -57,6 +67,10 @@ _PARTICLE_ENDS = (
 _CONNECTIVES = ("そして", "しかし", "ただし", "また", "だから", "それで", "ところが", "一方", "なお", "つまり")
 
 
+_SHORT_REPLIES = {"はい", "うん", "ええ", "あれ", "えっ", "そう", "いや", "ありがとう", "ごめん"}
+_CONTINUATIONS = {"か", "ね", "よ", "の", "が", "を", "に", "は", "と", "も", "へ", "で", "って"}
+
+
 def clean_text(value: str) -> str:
     return _JP_SPACE.sub("", _SPACE.sub(" ", value).strip())
 
@@ -90,12 +104,47 @@ def _linguistic_score(left: str, right: str) -> int:
     return 0
 
 
+def _speech_ranges(transcript: Transcript) -> list[tuple[int, int]]:
+    refinement = transcript.metadata.get("refinement")
+    ranges = refinement.get("speech_intervals_ms") if isinstance(refinement, dict) else None
+    if not isinstance(ranges, list):
+        return []
+    result = []
+    for item in ranges:
+        if not isinstance(item, list) or len(item) != 2 or any(type(x) is not int for x in item):
+            return []
+        a, b = item
+        if a < 0 or b <= a or (result and result[-1][1] > a):
+            return []
+        result.append((a, b))
+    return result
+
+
+def _pause_ms(start: int, end: int, speech: list[tuple[int, int]], ends: list[int]) -> int:
+    """With boundary VAD, discount gaps caused by missing/misaligned timestamps."""
+    if end <= start or not speech:
+        return max(0, end - start)
+    cursor = start
+    longest = 0
+    for i in range(bisect_right(ends, start), len(speech)):
+        a, b = speech[i]
+        if a >= end:
+            break
+        longest = max(longest, min(a, end) - cursor)
+        cursor = max(cursor, b)
+        if cursor >= end:
+            break
+    return max(longest, end - cursor, 0)
+
+
 def transcript_to_cues(transcript: Transcript, config: SubtitleConfig) -> list[Cue]:
     units = transcript.units
     if not units:
         if transcript.text.strip():
             raise RuntimeError("recognizer returned text without aligned timestamps")
         return []
+    speech = _speech_ranges(transcript)
+    speech_ends = [b for _, b in speech]
     cues, start = [], 0
     while start < len(units):
         candidates: list[tuple[float, int]] = []
@@ -105,17 +154,28 @@ def transcript_to_cues(transcript: Transcript, config: SubtitleConfig) -> list[C
             duration = units[end - 1].end_ms - units[start].start_ms
             right = _join(units, end, min(len(units), end + 4)) if end < len(units) else ""
             linguistic = _linguistic_score(text, right)
-            gap = units[end].start_ms - units[end - 1].end_ms if end < len(units) else 0
+            gap = _pause_ms(units[end - 1].end_ms, units[end].start_ms, speech, speech_ends) if end < len(units) else 0
+            following = units[end].text.strip() if end < len(units) else ""
+            continuation = following in _CONTINUATIONS or following.startswith(("から", "けど", "けれど", "ので"))
             enough = len(text) >= config.min_chars_per_cue
             score = linguistic - abs(len(text) - config.target_chars_per_cue) * 3
             score += 850 if gap >= config.pause_break_ms else 260 if gap >= config.soft_pause_ms else 0
+            if continuation and linguistic < 1000:
+                score -= 900
             if enough or end == len(units) or linguistic >= 1000:
                 candidates.append((score, end))
-            if (linguistic >= 1000 or gap >= config.pause_break_ms) and (enough or linguistic >= 1000):
-                selected = end
-                break
             if len(text) > config.max_chars_per_cue or duration > config.max_cue_ms:
                 selected = max((item for item in candidates if item[1] < end), default=(0, max(start + 1, end - 1)))[1]
+                break
+            # A substantial pause or short reply should not be glued to the next
+            # sentence merely to satisfy the preferred minimum character count.
+            if (
+                linguistic >= 1000
+                or gap >= max(1000, config.pause_break_ms)
+                or (gap >= config.pause_break_ms and not continuation and linguistic >= 420)
+                or (gap >= config.pause_break_ms and not continuation and text in _SHORT_REPLIES)
+            ):
+                selected = end
                 break
             if end == len(units):
                 selected = end
@@ -131,7 +191,93 @@ def transcript_to_cues(transcript: Transcript, config: SubtitleConfig) -> list[C
             )
         )
         start = selected
-    return _normalize_timing(cues, config)
+    normalized = _normalize_timing(cues, config)
+    return _consolidate_short_cues(normalized, units, config)
+
+
+def _try_merge_pair(
+    left: Cue,
+    right: Cue,
+    units: list[TimedUnit],
+    config: SubtitleConfig,
+) -> tuple[tuple[int, int, int, int], Cue] | None:
+    if not left.unit_ids or not right.unit_ids:
+        return None
+    if left.unit_ids[0] < 0 or right.unit_ids[-1] >= len(units):
+        return None
+    if left.unit_ids[-1] + 1 != right.unit_ids[0]:
+        return None
+    if not (0 <= left.start_ms < left.end_ms <= right.start_ms < right.end_ms):
+        return None
+    if left.end_ms - left.start_ms >= config.max_cue_ms or right.end_ms - right.start_ms >= config.max_cue_ms:
+        return None
+    left_last = units[left.unit_ids[-1]]
+    right_first = units[right.unit_ids[0]]
+    if right_first.start_ms < left_last.start_ms:
+        return None
+    raw_gap_ms = right_first.start_ms - left_last.end_ms
+    if raw_gap_ms > config.soft_pause_ms:
+        return None
+    merged_duration = right.end_ms - left.start_ms
+    if merged_duration < max(config.min_cue_ms, config.short_cue_merge_ms) or merged_duration > config.max_cue_ms:
+        return None
+    merged_unit_ids = left.unit_ids + right.unit_ids
+    merged_text = clean_text("".join(units[uid].text for uid in merged_unit_ids))
+    if not merged_text or len(merged_text) > config.max_chars_per_cue:
+        return None
+    linguistic = _linguistic_score(left.text, right.text)
+    following = right_first.text.strip()
+    continuation = following in _CONTINUATIONS or following.startswith(("から", "けど", "けれど", "ので"))
+    break_cost = linguistic - 900 if continuation and linguistic < 1000 else linguistic
+    gap_ms = max(0, raw_gap_ms)
+    key = (
+        break_cost + gap_ms,
+        gap_ms,
+        merged_duration,
+        abs(len(merged_text) - config.target_chars_per_cue),
+    )
+    return key, Cue(left.start_ms, right.end_ms, merged_text, merged_unit_ids)
+
+
+def _consolidate_short_cues(cues: list[Cue], units: list[TimedUnit], config: SubtitleConfig) -> list[Cue]:
+    threshold = config.short_cue_merge_ms
+    if type(threshold) is not int or threshold < 0:
+        raise ValueError("subtitle.short_cue_merge_ms must be an integer at least 0")
+    if threshold == 0 or len(cues) < 2:
+        return cues
+    result: list[Cue] = []
+    merged_flags: list[bool] = []
+    index = 0
+    while index < len(cues):
+        cue = cues[index]
+        if cue.end_ms - cue.start_ms >= threshold:
+            result.append(cue)
+            merged_flags.append(False)
+            index += 1
+            continue
+        left_choice = _try_merge_pair(result[-1], cue, units, config) if result and not merged_flags[-1] else None
+        right_choice = _try_merge_pair(cue, cues[index + 1], units, config) if index + 1 < len(cues) else None
+        if left_choice is not None and right_choice is not None:
+            next_cue = cues[index + 1]
+            next_is_stranded_short = next_cue.end_ms - next_cue.start_ms < threshold and (
+                index + 2 >= len(cues) or _try_merge_pair(next_cue, cues[index + 2], units, config) is None
+            )
+            use_left = not next_is_stranded_short and left_choice[0] <= right_choice[0]
+        else:
+            use_left = left_choice is not None
+        if use_left and left_choice is not None:
+            result[-1] = left_choice[1]
+            merged_flags[-1] = True
+            index += 1
+        elif right_choice is not None:
+            result.append(right_choice[1])
+            merged_flags.append(True)
+            index += 2
+        else:
+            result.append(cue)
+            merged_flags.append(False)
+            index += 1
+    return result
 
 
 def _normalize_timing(cues: list[Cue], config: SubtitleConfig) -> list[Cue]:

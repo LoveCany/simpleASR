@@ -71,6 +71,33 @@ def test_reject_overlapping_speech_and_invalid_window() -> None:
         plan_contiguous_chunks(*args, target_s=3, search_s=2, hard_limit_s=4)
 
 
+def test_vad_prefers_longer_pause_over_nearby_microgap() -> None:
+    wave = np.arange(80, dtype=np.float32)
+    speech = (SampleRange(0, 21), SampleRange(27, 29), SampleRange(31, 80))
+    plan = plan_contiguous_chunks(
+        "audio",
+        AudioTimeline(10, 80),
+        wave,
+        target_s=3,
+        search_s=1,
+        hard_limit_s=4,
+        speech_ranges=speech,
+        preferred_pause_ms=350,
+    )
+    assert plan.chunks[0].window.core.end == 24
+    baseline = plan_contiguous_chunks(
+        "audio",
+        AudioTimeline(10, 80),
+        wave,
+        target_s=3,
+        search_s=1,
+        hard_limit_s=4,
+        speech_ranges=speech,
+        preferred_pause_ms=0,
+    )
+    assert baseline.chunks[0].window.core.end == 30
+
+
 @pytest.mark.parametrize("strategy", ["fixed", "vad-guided"])
 def test_plan_strategy_selection(strategy, tmp_path) -> None:
     config = AppConfig(engine="qwen3-asr")

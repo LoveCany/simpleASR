@@ -153,6 +153,7 @@ class Qwen3ASRAdapter(ASRAdapter):
                 search_s=policy.search_s if strategy == "vad-guided" else 0,
                 hard_limit_s=self.hard_limit_s,
                 speech_ranges=ranges,
+                preferred_pause_ms=policy.preferred_pause_ms if strategy == "vad-guided" else 0,
             )
         chunks = self.split_audio_into_chunks(
             wav=waveform,

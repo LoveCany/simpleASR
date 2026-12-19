@@ -55,6 +55,7 @@ class ChunkingConfig:
     vad_threshold: float = 0.35
     vad_min_silence_ms: int = 100
     vad_speech_pad_ms: int = 40
+    preferred_pause_ms: int = 0
 
 
 @dataclass(slots=True)
@@ -89,6 +90,11 @@ class SubtitleConfig:
     min_cue_ms: int = 700
     max_cue_ms: int = 7000
     min_chars_per_cue: int = 6
+    short_cue_merge_ms: int = 0
+
+    def __post_init__(self) -> None:
+        if type(self.short_cue_merge_ms) is not int or self.short_cue_merge_ms < 0:
+            raise ValueError("subtitle.short_cue_merge_ms must be an integer at least 0")
 
 
 @dataclass(slots=True)

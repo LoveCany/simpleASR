@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from importlib.metadata import PackageNotFoundError, version
 from math import isfinite
@@ -249,6 +249,16 @@ class AcousticArtifact:
             [u.timing for u in self.effective_units],
             json.loads(self._metadata_json),
         )
+
+    def with_refined_units(self, units: tuple[EffectiveUnit, ...], refinement: dict[str, Any]) -> AcousticArtifact:
+        """Non-destructive one-to-one refinement; keep raw evidence and identities intact."""
+        if [(u.id, u.raw_ids, u.granularity) for u in units] != [
+            (u.id, u.raw_ids, u.granularity) for u in self.effective_units
+        ]:
+            raise ValueError("refinement must preserve effective unit identities and raw links")
+        metadata = json.loads(self._metadata_json)
+        metadata["refinement"] = refinement
+        return replace(self, effective_units=units, _metadata_json=_json_object(metadata))
 
     @property
     def issues(self) -> tuple[Issue, ...]:

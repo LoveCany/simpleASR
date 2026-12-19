@@ -115,6 +115,7 @@ def plan_contiguous_chunks(
     hard_limit_s: float,
     speech_ranges: Sequence[SampleRange] | None = None,
     min_input_s: float = 0.5,
+    preferred_pause_ms: int = 0,
 ) -> ChunkPlan:
     """Fixed or speech-safe contiguous planning; never remove silence or use low-energy fallback.
 
@@ -124,6 +125,8 @@ def plan_contiguous_chunks(
     import numpy as np
 
     validate_chunk_policy(target_s, search_s, hard_limit_s, min_input_s=min_input_s)
+    if type(preferred_pause_ms) is not int or preferred_pause_ms < 0:
+        raise ValueError("preferred_pause_ms must be a non-negative integer")
     if waveform.ndim != 1 or len(waveform) != timeline.sample_count or not timeline.sample_count:
         raise ValueError("chunking requires non-empty mono audio matching its timeline")
     rate = timeline.sample_rate
@@ -173,9 +176,13 @@ def plan_contiguous_chunks(
                 lo, hi = max(lower, gap.start), min(upper, gap.end)
                 if lo <= hi:
                     cut = (lo + hi) // 2
-                    candidates.append((abs(cut - nominal), -(hi - lo), cut))
+                    # A longer VAD gap is a better pause candidate than a micro-gap
+                    # nearest the target. A pause is not evidence of a sentence end.
+                    margin = min(cut - gap.start, gap.end - cut)
+                    strong = 2 * margin * 1000 >= preferred_pause_ms * rate
+                    candidates.append((not strong, abs(cut - nominal), -(hi - lo), cut))
             if candidates:
-                end = min(candidates)[2]
+                end = min(candidates)[3]
                 reason = "vad-silence"
         span = SampleRange(cursor, end)
         padding = max(0, minimum - span.count)

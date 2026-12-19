@@ -158,6 +158,7 @@ def resolve_execution_plan(config: AppConfig, base: Path) -> ExecutionPlan:
                 if field != "alignment.enabled"
             )
             if strategy == "vad-guided":
+                _number(config.chunking.preferred_pause_ms, "chunking.preferred_pause_ms", integer=True)
                 VadPolicy(
                     config.chunking.vad_threshold,
                     0,

@@ -201,6 +201,15 @@ def test_new_chunk_routes_preserve_offsets_and_bypass_legacy_splitter(strategy, 
     assert ("qwen-align", 1, 2, 1.0, 2.0) in progress
 
 
+def test_fixed_chunking_ignores_inactive_vad_pause_preference() -> None:
+    adapter = _fake_adapter()
+    adapter.config.chunking.strategy = "fixed"
+    adapter.config.chunking.target_s = 1
+    adapter.config.chunking.preferred_pause_ms = -1
+    transcript = adapter.transcribe("audio.wav")
+    assert transcript.metadata["chunk_strategy"] == "fixed"
+
+
 @pytest.mark.parametrize("stage", ["planning", "asr", "switch", "align", "progress"])
 def test_staged_gpu_offloads_both_models_on_failure(stage) -> None:
     adapter = _fake_adapter()
