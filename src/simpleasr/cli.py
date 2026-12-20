@@ -90,6 +90,11 @@ def build_parser() -> argparse.ArgumentParser:
     recover.add_argument("--device", help="override device (must match artifact manifest)")
     recover.add_argument("--precision", help="override precision (must match artifact manifest)")
     recover.add_argument("--anchor-tolerance-ms", type=int, help="bounded anchor agreement tolerance in ms")
+    recover.add_argument(
+        "--context-tokens",
+        type=int,
+        help="opt-in bounded same-span context tokens per side for retry (0-3, default 0)",
+    )
     download = commands.add_parser("download-models", help="download complete Hugging Face snapshots")
     download.add_argument("--engine", choices=(*REPOSITORIES.keys(), "all"), required=True)
     download.add_argument("--dir", type=Path, default=Path("models"))
@@ -157,6 +162,7 @@ def run(args: argparse.Namespace) -> int:
             args.review_json,
             config_path=config_path,
             anchor_tolerance_ms=args.anchor_tolerance_ms,
+            context_tokens=args.context_tokens,
         )
         print(
             f"Created {args.output} ({count} cues; recovered {summary['accepted_raw_units']} units "

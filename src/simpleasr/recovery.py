@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 ALGORITHM = "qwen3-forced-aligner-zero-duration-recovery-v1"
 AlignerFn = Callable[["ndarray", int, str, str], tuple[LocalTimedUnit, ...]]
 _JAPANESE_RETRY_SEPARATORS = (" ", "、", ",")
+MAX_CONTEXT_TOKENS = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,9 +47,10 @@ class RecoveryPolicy:
     max_window_ms: int = 10000
     anchor_tolerance_ms: int = 240
     require_speech_when_available: bool = True
+    context_tokens: int = 0
 
     def __post_init__(self) -> None:
-        for name in ("min_token_ms", "min_window_ms", "max_window_ms", "anchor_tolerance_ms"):
+        for name in ("min_token_ms", "min_window_ms", "max_window_ms", "anchor_tolerance_ms", "context_tokens"):
             value = getattr(self, name)
             if type(value) is not int:
                 raise ValueError(f"recovery policy {name} must be an integer")
@@ -62,6 +64,8 @@ class RecoveryPolicy:
             raise ValueError("recovery policy anchor_tolerance_ms must be non-negative")
         if type(self.require_speech_when_available) is not bool:
             raise ValueError("recovery policy require_speech_when_available must be true or false")
+        if not (0 <= self.context_tokens <= MAX_CONTEXT_TOKENS):
+            raise ValueError(f"recovery policy context_tokens must be between 0 and {MAX_CONTEXT_TOKENS}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,6 +384,23 @@ def _select_japanese_separator_retry_text(
 
 
 @dataclass(frozen=True, slots=True)
+class _ContextWindow:
+    context_step: int
+    left_ctx_raw: tuple[RawTiming, ...]
+    right_ctx_raw: tuple[RawTiming, ...]
+    left_ctx_eff: tuple[EffectiveUnit, ...]
+    right_ctx_eff: tuple[EffectiveUnit, ...]
+    slice_start_sample: int
+    slice_end_sample: int
+    window_start_ms: int
+    window_end_ms: int
+    expected_tokens: tuple[str, ...]
+    retry_text: str
+    left_anchor_pos: int
+    right_anchor_pos: int
+
+
+@dataclass(frozen=True, slots=True)
 class _CandidateGroup:
     span: RawSpan
     left_raw: RawTiming
@@ -393,6 +414,156 @@ class _CandidateGroup:
     slice_end_sample: int
     expected_tokens: tuple[str, ...]
     retry_text: str
+    run_base_attempt: bool = True
+    context_windows: tuple[_ContextWindow, ...] = ()
+
+
+def _build_context_windows(
+    span: RawSpan,
+    left_raw_index: int,
+    right_raw_index: int,
+    left_eff_index: int,
+    right_eff_index: int,
+    omitted: tuple[RawTiming, ...],
+    effective: tuple[EffectiveUnit, ...],
+    raw_to_eff: dict[str, list[int]],
+    rate: int,
+    sample_count: int,
+    policy: RecoveryPolicy,
+) -> tuple[_ContextWindow, ...]:
+    """Build bounded, deduplicated progressive same-span context windows around [L, omitted..., R]."""
+    if policy.context_tokens <= 0 or span.window is None:
+        return ()
+    window = span.window
+    units = span.units
+    left_eff = effective[left_eff_index]
+    right_eff = effective[right_eff_index]
+
+    def _valid_neighbor(ri: int, expected_ei: int) -> tuple[RawTiming, EffectiveUnit] | None:
+        if not (0 <= ri < len(units)) or not (0 <= expected_ei < len(effective)):
+            return None
+        ru = units[ri]
+        if not _is_valid_positive_raw(ru):
+            return None
+        try:
+            window.source_sample(round(ru.start_s * rate))
+            window.source_sample(round(ru.end_s * rate))
+        except ValueError:
+            return None
+        if raw_to_eff.get(ru.id) != [expected_ei]:
+            return None
+        eu = effective[expected_ei]
+        if eu.raw_ids != (ru.id,):
+            return None
+        if not lexical_chars(ru.text) or lexical_chars(ru.text) != lexical_chars(eu.timing.text):
+            return None
+        if eu.timing.start_ms >= eu.timing.end_ms:
+            return None
+        return ru, eu
+
+    left_ctx: list[tuple[RawTiming, EffectiveUnit]] = []
+    right_ctx: list[tuple[RawTiming, EffectiveUnit]] = []
+    cur_start_ms = left_eff.timing.start_ms
+    cur_end_ms = right_eff.timing.end_ms
+    l_done = False
+    r_done = False
+    windows: list[_ContextWindow] = []
+
+    for step in range(1, policy.context_tokens + 1):
+        grew = False
+        if not l_done:
+            cand_ri = left_raw_index - step
+            cand_ei = left_eff_index - step
+            pair = _valid_neighbor(cand_ri, cand_ei)
+            if pair is None:
+                l_done = True
+            else:
+                _ru, eu = pair
+                new_start_ms = eu.timing.start_ms
+                s_start = round(new_start_ms * rate / 1000)
+                prev_ok = cand_ei == 0 or effective[cand_ei - 1].timing.start_ms <= new_start_ms
+                if (
+                    eu.timing.end_ms <= cur_start_ms
+                    and prev_ok
+                    and cur_end_ms - new_start_ms <= policy.max_window_ms
+                    and 0 <= s_start
+                    and window.input_range.start <= s_start
+                ):
+                    left_ctx.append(pair)
+                    cur_start_ms = new_start_ms
+                    grew = True
+                else:
+                    l_done = True
+
+        if not r_done:
+            cand_ri = right_raw_index + step
+            cand_ei = right_eff_index + step
+            pair = _valid_neighbor(cand_ri, cand_ei)
+            if pair is None:
+                r_done = True
+            else:
+                _ru, eu = pair
+                new_end_ms = eu.timing.end_ms
+                s_end = round(new_end_ms * rate / 1000)
+                next_ok = cand_ei + 1 == len(effective) or eu.timing.start_ms <= effective[cand_ei + 1].timing.start_ms
+                if (
+                    eu.timing.start_ms >= cur_end_ms
+                    and next_ok
+                    and new_end_ms - cur_start_ms <= policy.max_window_ms
+                    and s_end <= sample_count
+                    and s_end <= window.input_range.end
+                ):
+                    right_ctx.append(pair)
+                    cur_end_ms = new_end_ms
+                    grew = True
+                else:
+                    r_done = True
+
+        if not grew:
+            break
+
+        win_ms = cur_end_ms - cur_start_ms
+        slice_start = round(cur_start_ms * rate / 1000)
+        slice_end = round(cur_end_ms * rate / 1000)
+        if not (
+            policy.min_window_ms <= win_ms <= policy.max_window_ms
+            and 0 <= slice_start < slice_end <= sample_count
+            and window.input_range.start <= slice_start
+            and slice_end <= window.input_range.end
+        ):
+            continue
+
+        ordered_left = tuple(reversed(left_ctx))
+        left_raws = tuple(ru for ru, _ in ordered_left)
+        left_effs = tuple(eu for _, eu in ordered_left)
+        right_raws = tuple(ru for ru, _ in right_ctx)
+        right_effs = tuple(eu for _, eu in right_ctx)
+        expected_tokens = (
+            *(ru.text for ru in left_raws),
+            units[left_raw_index].text,
+            *(u.text for u in omitted),
+            units[right_raw_index].text,
+            *(ru.text for ru in right_raws),
+        )
+        windows.append(
+            _ContextWindow(
+                context_step=step,
+                left_ctx_raw=left_raws,
+                right_ctx_raw=right_raws,
+                left_ctx_eff=left_effs,
+                right_ctx_eff=right_effs,
+                slice_start_sample=slice_start,
+                slice_end_sample=slice_end,
+                window_start_ms=cur_start_ms,
+                window_end_ms=cur_end_ms,
+                expected_tokens=expected_tokens,
+                retry_text=_retry_text(expected_tokens, span.language),
+                left_anchor_pos=len(left_raws),
+                right_anchor_pos=len(left_raws) + 1 + len(omitted),
+            )
+        )
+
+    return tuple(windows)
 
 
 def _screen_groups(
@@ -516,7 +687,8 @@ def _screen_groups(
                 continue
 
             window_ms = right_end_ms - left_start_ms
-            if not (policy.min_window_ms <= window_ms <= policy.max_window_ms):
+            base_window_ok = policy.min_window_ms <= window_ms <= policy.max_window_ms
+            if not base_window_ok and (policy.context_tokens == 0 or window_ms > policy.max_window_ms):
                 rejected_records.append({**base_record, "reason": "window-out-of-bounds"})
                 i = j
                 continue
@@ -563,6 +735,24 @@ def _screen_groups(
                     i = j
                     continue
 
+            context_windows = _build_context_windows(
+                span,
+                i - 1,
+                j,
+                left_idx,
+                right_idx,
+                omitted,
+                effective,
+                raw_to_eff,
+                rate,
+                sample_count,
+                policy,
+            )
+            if not base_window_ok and not context_windows:
+                rejected_records.append({**base_record, "reason": "window-out-of-bounds"})
+                i = j
+                continue
+
             eligible.append(
                 _CandidateGroup(
                     span=span,
@@ -577,11 +767,53 @@ def _screen_groups(
                     slice_end_sample=slice_end,
                     expected_tokens=expected_tokens,
                     retry_text=_retry_text(expected_tokens, span.language),
+                    run_base_attempt=base_window_ok,
+                    context_windows=context_windows,
                 )
             )
             i = j
 
     return eligible, rejected_records, total_zero_raw, total_groups
+
+
+def _audit_returned_timestamps(returned: tuple[LocalTimedUnit, ...]) -> list[dict[str, Any]]:
+    return [
+        {"text": item.text, "start_s": raw_number(item.start_s), "end_s": raw_number(item.end_s)} for item in returned
+    ]
+
+
+def _align_with_separator_retry(
+    local_wave: ndarray,
+    rate: int,
+    language: str,
+    expected_tokens: tuple[str, ...],
+    initial_retry_text: str,
+    aligner: AlignerFn,
+    verify_fn: Callable[[tuple[LocalTimedUnit, ...]], str | None],
+) -> tuple[str, tuple[LocalTimedUnit, ...], str | None, dict[str, Any] | None]:
+    retry_text = initial_retry_text
+    returned = aligner(local_wave, rate, retry_text, language)
+    reason = verify_fn(returned)
+    tokenization_retry: dict[str, Any] | None = None
+
+    if (
+        reason == "token-sequence-mismatch"
+        and language.lower() == "japanese"
+        and _same_lexical_retokenization(expected_tokens, returned)
+    ):
+        selected = _select_japanese_separator_retry_text(expected_tokens, retry_text)
+        if selected is not None:
+            alt_text, separator = selected
+            initial_returned_audit = _audit_returned_timestamps(returned)
+            retry_text = alt_text
+            returned = aligner(local_wave, rate, retry_text, language)
+            reason = verify_fn(returned)
+            tokenization_retry = {
+                "initial_retry_text": initial_retry_text,
+                "initial_returned_local_timestamps": initial_returned_audit,
+                "separator": separator,
+            }
+    return retry_text, returned, reason, tokenization_retry
 
 
 def recover_artifact(
@@ -625,45 +857,144 @@ def recover_artifact(
     rejected_after_align = 0
     rejected_after_align_raw = 0
     tokenization_retry_groups = 0
+    context_retry_groups = 0
+    context_retry_attempts = 0
+    context_accepted_groups = 0
+    context_accepted_raw_units = 0
 
     for cand in eligible:
         attempted_raw_units += len(cand.omitted)
-        local_wave = waveform[cand.slice_start_sample : cand.slice_end_sample]
-        offset_s = cand.slice_start_sample / rate
         left_start_ms, left_end_ms = cand.left_eff.timing.start_ms, cand.left_eff.timing.end_ms
         right_start_ms, right_end_ms = cand.right_eff.timing.start_ms, cand.right_eff.timing.end_ms
+        group_had_tok_retry = False
 
-        retry_text = cand.retry_text
-        returned = aligner(local_wave, rate, retry_text, cand.span.language)
-        reason = _verify_candidate_alignment(cand, returned, offset_s, policy, speech)
-        tokenization_retry: dict[str, Any] | None = None
+        base_attempt_audit: dict[str, Any] | None = None
+        winning_slice_start = cand.slice_start_sample
+        winning_slice_end = cand.slice_end_sample
+        winning_window_ms = [left_start_ms, right_end_ms]
+        winning_retry_text = cand.retry_text
+        winning_expected_tokens = cand.expected_tokens
+        winning_returned: tuple[LocalTimedUnit, ...] = ()
+        winning_tok_retry: dict[str, Any] | None = None
+        winning_omitted_slice: tuple[LocalTimedUnit, ...] = ()
+        final_reason: str | None = None
+        accepted_via_context = False
 
-        if (
-            reason == "token-sequence-mismatch"
-            and cand.span.language.lower() == "japanese"
-            and _same_lexical_retokenization(cand.expected_tokens, returned)
-        ):
-            selected = _select_japanese_separator_retry_text(cand.expected_tokens, retry_text)
-            if selected is not None:
-                alt_text, separator = selected
-                initial_returned_audit = [
-                    {"text": item.text, "start_s": raw_number(item.start_s), "end_s": raw_number(item.end_s)}
-                    for item in returned
-                ]
-                retry_text = alt_text
-                returned = aligner(local_wave, rate, retry_text, cand.span.language)
-                reason = _verify_candidate_alignment(cand, returned, offset_s, policy, speech)
-                tokenization_retry = {
-                    "initial_retry_text": cand.retry_text,
-                    "initial_returned_local_timestamps": initial_returned_audit,
-                    "separator": separator,
+        if cand.run_base_attempt:
+            local_wave = waveform[cand.slice_start_sample : cand.slice_end_sample]
+            offset_s = cand.slice_start_sample / rate
+            retry_text, returned, reason, tokenization_retry = _align_with_separator_retry(
+                local_wave,
+                rate,
+                cand.span.language,
+                cand.expected_tokens,
+                cand.retry_text,
+                aligner,
+                lambda ret, _off=offset_s: _verify_candidate_alignment(cand, ret, _off, policy, speech),
+            )
+            if tokenization_retry is not None:
+                group_had_tok_retry = True
+            winning_retry_text = retry_text
+            winning_returned = returned
+            winning_tok_retry = tokenization_retry
+            final_reason = reason
+            if reason is None:
+                winning_omitted_slice = returned[1:-1]
+            else:
+                base_attempt_audit = {
+                    "input_sample_range": [cand.slice_start_sample, cand.slice_end_sample],
+                    "window_ms": [left_start_ms, right_end_ms],
+                    "retry_text": retry_text,
+                    "expected_tokens": list(cand.expected_tokens),
+                    "returned_local_timestamps": _audit_returned_timestamps(returned),
+                    "reason": reason,
                 }
-                tokenization_retry_groups += 1
+                if tokenization_retry is not None:
+                    base_attempt_audit["tokenization_retry"] = tokenization_retry
 
-        returned_audit = [
-            {"text": item.text, "start_s": raw_number(item.start_s), "end_s": raw_number(item.end_s)}
-            for item in returned
-        ]
+        context_retries_audit: list[dict[str, Any]] = []
+        if (not cand.run_base_attempt or final_reason is not None) and cand.context_windows:
+            context_retry_groups += 1
+            last_ctx: (
+                tuple[_ContextWindow, str, tuple[LocalTimedUnit, ...], str | None, dict[str, Any] | None] | None
+            ) = None
+            for cw in cand.context_windows:
+                context_retry_attempts += 1
+                ctx_wave = waveform[cw.slice_start_sample : cw.slice_end_sample]
+                ctx_offset_s = cw.slice_start_sample / rate
+                outer_anchors = tuple((idx, eu) for idx, eu in enumerate(cw.left_ctx_eff)) + tuple(
+                    (cw.right_anchor_pos + 1 + idx, eu) for idx, eu in enumerate(cw.right_ctx_eff)
+                )
+                ctx_retry_text, ctx_returned, ctx_reason, ctx_tok_retry = _align_with_separator_retry(
+                    ctx_wave,
+                    rate,
+                    cand.span.language,
+                    cw.expected_tokens,
+                    cw.retry_text,
+                    aligner,
+                    lambda ret, _cw=cw, _off=ctx_offset_s, _outer=outer_anchors: _verify_alignment_window(
+                        _cw.expected_tokens,
+                        ret,
+                        _off,
+                        _cw.window_start_ms,
+                        _cw.window_end_ms,
+                        cand.left_eff,
+                        cand.right_eff,
+                        _cw.left_anchor_pos,
+                        _cw.right_anchor_pos,
+                        _outer,
+                        policy,
+                        speech,
+                    ),
+                )
+                if ctx_tok_retry is not None:
+                    group_had_tok_retry = True
+                ctx_entry: dict[str, Any] = {
+                    "context_step": cw.context_step,
+                    "left_context_raw_ids": [u.id for u in cw.left_ctx_raw],
+                    "right_context_raw_ids": [u.id for u in cw.right_ctx_raw],
+                    "left_context_effective_ids": [u.id for u in cw.left_ctx_eff],
+                    "right_context_effective_ids": [u.id for u in cw.right_ctx_eff],
+                    "input_sample_range": [cw.slice_start_sample, cw.slice_end_sample],
+                    "window_ms": [cw.window_start_ms, cw.window_end_ms],
+                    "retry_text": ctx_retry_text,
+                    "expected_tokens": list(cw.expected_tokens),
+                    "returned_local_timestamps": _audit_returned_timestamps(ctx_returned),
+                    "status": "accepted" if ctx_reason is None else "rejected",
+                    "reason": ctx_reason,
+                }
+                if ctx_tok_retry is not None:
+                    ctx_entry["tokenization_retry"] = ctx_tok_retry
+                context_retries_audit.append(ctx_entry)
+                last_ctx = (cw, ctx_retry_text, ctx_returned, ctx_reason, ctx_tok_retry)
+
+                if ctx_reason is None:
+                    winning_slice_start = cw.slice_start_sample
+                    winning_slice_end = cw.slice_end_sample
+                    winning_window_ms = [cw.window_start_ms, cw.window_end_ms]
+                    winning_retry_text = ctx_retry_text
+                    winning_expected_tokens = cw.expected_tokens
+                    winning_returned = ctx_returned
+                    winning_tok_retry = ctx_tok_retry
+                    winning_omitted_slice = ctx_returned[cw.left_anchor_pos + 1 : cw.right_anchor_pos]
+                    final_reason = None
+                    accepted_via_context = True
+                    break
+
+            if not accepted_via_context and not cand.run_base_attempt and last_ctx is not None:
+                cw, ctx_retry_text, ctx_returned, ctx_reason, ctx_tok_retry = last_ctx
+                winning_slice_start = cw.slice_start_sample
+                winning_slice_end = cw.slice_end_sample
+                winning_window_ms = [cw.window_start_ms, cw.window_end_ms]
+                winning_retry_text = ctx_retry_text
+                winning_expected_tokens = cw.expected_tokens
+                winning_returned = ctx_returned
+                winning_tok_retry = ctx_tok_retry
+                final_reason = ctx_reason
+
+        if group_had_tok_retry:
+            tokenization_retry_groups += 1
+
         record: dict[str, Any] = {
             "span_id": cand.span.id,
             "left_anchor_raw_id": cand.left_raw.id,
@@ -672,32 +1003,37 @@ def recover_artifact(
             "right_anchor_effective_id": cand.right_eff.id,
             "omitted_raw_ids": [u.id for u in cand.omitted],
             "omitted_tokens": [u.text for u in cand.omitted],
-            "input_sample_range": [cand.slice_start_sample, cand.slice_end_sample],
+            "input_sample_range": [winning_slice_start, winning_slice_end],
             "sample_rate": rate,
-            "window_ms": [left_start_ms, right_end_ms],
+            "window_ms": winning_window_ms,
             "free_gap_ms": [left_end_ms, right_start_ms],
-            "retry_text": retry_text,
-            "expected_tokens": list(cand.expected_tokens),
-            "returned_local_timestamps": returned_audit,
+            "retry_text": winning_retry_text,
+            "expected_tokens": list(winning_expected_tokens),
+            "returned_local_timestamps": _audit_returned_timestamps(winning_returned),
             "stage": "alignment",
         }
-        if tokenization_retry is not None:
-            record["tokenization_retry"] = tokenization_retry
+        if winning_tok_retry is not None:
+            record["tokenization_retry"] = winning_tok_retry
+        if context_retries_audit:
+            if accepted_via_context and base_attempt_audit is not None:
+                record["base_attempt"] = base_attempt_audit
+            record["context_retries"] = context_retries_audit
 
-        if reason is not None:
+        if final_reason is not None:
             record["status"] = "rejected"
-            record["reason"] = reason
+            record["reason"] = final_reason
             audit_groups.append(record)
             rejected_after_align += 1
             rejected_after_align_raw += len(cand.omitted)
             continue
 
+        winning_offset_s = winning_slice_start / rate
         new_units: list[EffectiveUnit] = []
         recovered_audit: list[dict[str, Any]] = []
-        for raw_unit, item in zip(cand.omitted, returned[1:-1], strict=True):
+        for raw_unit, item in zip(cand.omitted, winning_omitted_slice, strict=True):
             assert item.start_s is not None and item.end_s is not None
-            start_ms = round((offset_s + item.start_s) * 1000)
-            end_ms = round((offset_s + item.end_s) * 1000)
+            start_ms = round((winning_offset_s + item.start_s) * 1000)
+            end_ms = round((winning_offset_s + item.end_s) * 1000)
             unit_id = f"recovered:{raw_unit.id}"
             new_units.append(
                 EffectiveUnit(unit_id, TimedUnit(raw_unit.text, start_ms, end_ms, None), (raw_unit.id,), "word")
@@ -710,6 +1046,10 @@ def recover_artifact(
         insertions[cand.left_eff_index] = new_units
         record["status"] = "accepted"
         record["reason"] = None
+        if accepted_via_context:
+            record["accepted_attempt"] = "context"
+            context_accepted_groups += 1
+            context_accepted_raw_units += len(new_units)
         record["recovered_units"] = recovered_audit
         audit_groups.append(record)
         accepted_groups += 1
@@ -737,6 +1077,10 @@ def recover_artifact(
             "accepted_raw_units": len(accepted_raw_ids),
             "rejected_raw_units": rejected_after_align_raw,
             "tokenization_retry_groups": tokenization_retry_groups,
+            "context_retry_groups": context_retry_groups,
+            "context_retry_attempts": context_retry_attempts,
+            "context_accepted_groups": context_accepted_groups,
+            "context_accepted_raw_units": context_accepted_raw_units,
             "rejection_reasons": dict(rejection_reasons),
         },
         "accepted_raw_ids": accepted_raw_ids,
@@ -745,22 +1089,26 @@ def recover_artifact(
     return artifact.with_recovered_units(tuple(new_effective), recovery_metadata)
 
 
-def _verify_candidate_alignment(
-    cand: _CandidateGroup,
+def _verify_alignment_window(
+    expected_tokens: tuple[str, ...],
     returned: tuple[LocalTimedUnit, ...],
     offset_s: float,
+    window_start_ms: int,
+    window_end_ms: int,
+    left_eff: EffectiveUnit,
+    right_eff: EffectiveUnit,
+    left_anchor_pos: int,
+    right_anchor_pos: int,
+    outer_anchors: tuple[tuple[int, EffectiveUnit], ...],
     policy: RecoveryPolicy,
     speech: tuple[tuple[int, int], ...] | None,
 ) -> str | None:
-    if len(returned) != len(cand.expected_tokens):
+    if len(returned) != len(expected_tokens):
         return "token-sequence-mismatch"
-    if tuple(item.text for item in returned) != cand.expected_tokens:
+    if tuple(item.text for item in returned) != expected_tokens:
         return "token-sequence-mismatch"
-    if tuple(lexical_chars(item.text) for item in returned) != tuple(lexical_chars(t) for t in cand.expected_tokens):
+    if tuple(lexical_chars(item.text) for item in returned) != tuple(lexical_chars(t) for t in expected_tokens):
         return "token-sequence-mismatch"
-
-    left_start_ms, left_end_ms = cand.left_eff.timing.start_ms, cand.left_eff.timing.end_ms
-    right_start_ms, right_end_ms = cand.right_eff.timing.start_ms, cand.right_eff.timing.end_ms
 
     intervals: list[tuple[int, int]] = []
     for item in returned:
@@ -775,7 +1123,7 @@ def _verify_candidate_alignment(
             return "invalid-or-out-of-window-interval"
         start_ms = round((offset_s + item.start_s) * 1000)
         end_ms = round((offset_s + item.end_s) * 1000)
-        if not (left_start_ms <= start_ms < end_ms <= right_end_ms):
+        if not (window_start_ms <= start_ms < end_ms <= window_end_ms):
             return "invalid-or-out-of-window-interval"
         intervals.append((start_ms, end_ms))
 
@@ -783,7 +1131,9 @@ def _verify_candidate_alignment(
         if prev[1] > curr[0]:
             return "non-monotonic-or-overlapping-returned-intervals"
 
-    pred_left, pred_right = intervals[0], intervals[-1]
+    left_start_ms, left_end_ms = left_eff.timing.start_ms, left_eff.timing.end_ms
+    right_start_ms, right_end_ms = right_eff.timing.start_ms, right_eff.timing.end_ms
+    pred_left, pred_right = intervals[left_anchor_pos], intervals[right_anchor_pos]
     tol = policy.anchor_tolerance_ms
     if (
         abs(pred_left[0] - left_start_ms) > tol
@@ -793,7 +1143,12 @@ def _verify_candidate_alignment(
     ):
         return "anchor-drift-over-tolerance"
 
-    for start_ms, end_ms in intervals[1:-1]:
+    for pos, eff in outer_anchors:
+        pred = intervals[pos]
+        if abs(pred[0] - eff.timing.start_ms) > tol or abs(pred[1] - eff.timing.end_ms) > tol:
+            return "context-anchor-drift-over-tolerance"
+
+    for start_ms, end_ms in intervals[left_anchor_pos + 1 : right_anchor_pos]:
         if end_ms - start_ms < policy.min_token_ms:
             return "recovered-token-too-short"
         if start_ms < left_end_ms or end_ms > right_start_ms:
@@ -803,6 +1158,29 @@ def _verify_candidate_alignment(
                 return "recovered-token-speech-absent"
 
     return None
+
+
+def _verify_candidate_alignment(
+    cand: _CandidateGroup,
+    returned: tuple[LocalTimedUnit, ...],
+    offset_s: float,
+    policy: RecoveryPolicy,
+    speech: tuple[tuple[int, int], ...] | None,
+) -> str | None:
+    return _verify_alignment_window(
+        cand.expected_tokens,
+        returned,
+        offset_s,
+        cand.left_eff.timing.start_ms,
+        cand.right_eff.timing.end_ms,
+        cand.left_eff,
+        cand.right_eff,
+        0,
+        len(cand.expected_tokens) - 1,
+        (),
+        policy,
+        speech,
+    )
 
 
 def recover_from_audio(

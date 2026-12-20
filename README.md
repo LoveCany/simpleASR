@@ -195,7 +195,10 @@ gap, exact one-to-one token agreement, bounded anchor agreement, and monotonic
 in-gap intervals. When Japanese Nagisa re-tokenization shifts boundaries on the
 concatenated retry text, recovery retries once with a verified non-lexical
 separator (stripped by the aligner) that preserves the exact raw token sequence,
-or abstains. Raw `invalid-interval` issues remain recorded; only verified
+or abstains. Pass `--context-tokens N` (`1`–`3`, default `0`) to opt into
+bounded progressive same-span context-window retries for failed or `< 500 ms`
+groups; every included inner and outer anchor must agree within
+`--anchor-tolerance-ms`. Raw `invalid-interval` issues remain recorded; only verified
 links reduce `unprojected-timing`. Use new output paths; existing outputs and
 repeated recovery are rejected. Recovered intervals remain model-derived
 candidates for review.

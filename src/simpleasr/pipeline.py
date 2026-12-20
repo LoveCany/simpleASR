@@ -93,6 +93,7 @@ def replay_recovery(
     *,
     config_path: Path | None = None,
     anchor_tolerance_ms: int | None = None,
+    context_tokens: int | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Replay opt-in targeted ForcedAligner recovery without rerunning ASR."""
     from .recovery import RecoveryPolicy, recover_from_audio
@@ -106,9 +107,12 @@ def replay_recovery(
     for path in outputs:
         if path.exists():
             raise ValueError(f"recovery output already exists: {path}")
-    policy = (
-        RecoveryPolicy() if anchor_tolerance_ms is None else RecoveryPolicy(anchor_tolerance_ms=anchor_tolerance_ms)
-    )
+    policy_kwargs: dict[str, int] = {}
+    if anchor_tolerance_ms is not None:
+        policy_kwargs["anchor_tolerance_ms"] = anchor_tolerance_ms
+    if context_tokens is not None:
+        policy_kwargs["context_tokens"] = context_tokens
+    policy = RecoveryPolicy(**policy_kwargs)
     artifact = load_artifact(original)
     with open_media(source) as media:
         recovered = recover_from_audio(artifact, media.decode_audio(), config, config_base, policy=policy)
