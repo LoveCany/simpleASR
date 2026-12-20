@@ -104,6 +104,14 @@ def build_parser() -> argparse.ArgumentParser:
             "(0-480, default 0; requires --context-tokens >= 1)"
         ),
     )
+    recover.add_argument(
+        "--edge-anchor-revision",
+        action="store_true",
+        help=(
+            "opt-in bounded owning-span edge anchor revision with contiguous cross-core validation context "
+            "(requires --context-tokens >= 1 and --max-anchor-shift-ms > 0)"
+        ),
+    )
     download = commands.add_parser("download-models", help="download complete Hugging Face snapshots")
     download.add_argument("--engine", choices=(*REPOSITORIES.keys(), "all"), required=True)
     download.add_argument("--dir", type=Path, default=Path("models"))
@@ -173,6 +181,7 @@ def run(args: argparse.Namespace) -> int:
             anchor_tolerance_ms=args.anchor_tolerance_ms,
             context_tokens=args.context_tokens,
             max_anchor_shift_ms=args.max_anchor_shift_ms,
+            edge_anchor_revision=args.edge_anchor_revision,
         )
         revised = summary.get("revised_anchor_count", 0)
         revised_note = f"; revised {revised} anchor(s)" if revised else ""

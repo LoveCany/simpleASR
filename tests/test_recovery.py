@@ -3328,3 +3328,1016 @@ def test_anchor_gap_enforces_max_anchor_shift_on_both_endpoints_left_and_right(
         assert audit["summary"]["accepted_raw_units"] == 0
         assert audit["summary"]["revised_anchor_count"] == 0
         assert audit["groups"][0]["reason"] == expected_reason
+
+
+def _two_span_edge_artifact(
+    tmp_path: Path,
+    *,
+    span0_units: tuple[RawTiming, ...],
+    span1_units: tuple[RawTiming, ...],
+    effective: list[TimedUnit],
+    links: tuple[tuple[str, ...], ...],
+    split_sample: int = 32000,
+    total_samples: int = 80000,
+    span0_text: str | None = None,
+    span1_text: str | None = None,
+    metadata: dict | None = None,
+    contiguous: bool = True,
+) -> AcousticArtifact:
+    timeline = AudioTimeline(16000, total_samples)
+    audio = AudioSource("source-1", "audio-1", tmp_path / "audio.wav", timeline)
+    s0_end = split_sample
+    s1_start = split_sample if contiguous else split_sample + 1600
+    w0 = AudioWindow("audio-1", SampleRange(0, s0_end), SampleRange(0, s0_end))
+    w1 = AudioWindow("audio-1", SampleRange(s1_start, total_samples), SampleRange(s1_start, total_samples))
+    t0 = span0_text if span0_text is not None else "".join(u.text for u in span0_units)
+    t1 = span1_text if span1_text is not None else "".join(u.text for u in span1_units)
+    sp0 = RawSpan("span-0", t0, "Japanese", "model-input", "word", span0_units, window=w0, cut_reason="vad-pause")
+    sp1 = RawSpan("span-1", t1, "Japanese", "model-input", "word", span1_units, window=w1, cut_reason="source-end")
+    cfg = AppConfig(engine="qwen3-asr")
+    cfg.inference.device = "cpu"
+    plan = resolve_execution_plan(cfg, tmp_path)
+    transcript = Transcript(
+        "qwen3-asr-1.7b",
+        "Japanese",
+        t0 + t1,
+        effective,
+        metadata if metadata is not None else {"alignment": "qwen"},
+    )
+    return AcousticArtifact.from_result(audio, transcript, EvidenceBundle((sp0, sp1), links), plan=plan, device="cpu")
+
+
+def test_edge_anchor_revision_policy_validation_and_default_disabled(tmp_path: Path) -> None:
+    assert RecoveryPolicy().edge_anchor_revision is False
+    with pytest.raises(ValueError, match="edge_anchor_revision"):
+        RecoveryPolicy(edge_anchor_revision=True)
+    with pytest.raises(ValueError, match="edge_anchor_revision"):
+        RecoveryPolicy(context_tokens=1, max_anchor_shift_ms=0, edge_anchor_revision=True)
+    with pytest.raises(ValueError, match="edge_anchor_revision"):
+        RecoveryPolicy(context_tokens=1, max_anchor_shift_ms=80, edge_anchor_revision=1)  # type: ignore[arg-type]
+
+    # Default R6 policy (edge_anchor_revision=False) leaves edge groups screened out unchanged.
+    waveform = np.zeros(80000, dtype=np.float32)
+    art = _two_span_edge_artifact(
+        tmp_path,
+        span0_units=(
+            RawTiming("span-0/timing-0", "な", 1.304, 1.384),
+            RawTiming("span-0/timing-1", "ん", 1.384, 1.464),
+            RawTiming("span-0/timing-2", "だろう", 1.464, 1.784),
+        ),
+        span1_units=(
+            RawTiming("span-1/timing-0", "一", 0.0, 0.0),
+            RawTiming("span-1/timing-1", "つ", 0.0, 0.32),
+            RawTiming("span-1/timing-2", "に", 0.32, 0.48),
+            RawTiming("span-1/timing-3", "なれ", 0.48, 0.64),
+        ),
+        effective=[
+            TimedUnit("な", 1304, 1384),
+            TimedUnit("ん", 1384, 1464),
+            TimedUnit("だろう", 1464, 1784),
+            TimedUnit("つ", 2000, 2320),
+            TimedUnit("に", 2320, 2480),
+            TimedUnit("なれ", 2480, 2640),
+        ],
+        links=(
+            ("span-0/timing-0",),
+            ("span-0/timing-1",),
+            ("span-0/timing-2",),
+            ("span-1/timing-1",),
+            ("span-1/timing-2",),
+            ("span-1/timing-3",),
+        ),
+        split_sample=32000,
+        metadata={"refinement": {"speech_intervals_ms": [[1250, 1950], [2050, 2700]]}},
+    )
+    rec = recover_artifact(
+        art,
+        waveform,
+        lambda *_: pytest.fail("edge_anchor_revision=False must not align edge groups"),
+        policy=RecoveryPolicy(context_tokens=3, max_anchor_shift_ms=480),
+    )
+    assert rec.effective_units == art.effective_units
+    audit = rec.to_transcript().metadata["recovery"]
+    assert audit["summary"]["attempted_groups"] == 0
+    assert audit["groups"][0]["reason"] == "edge-no-bracket-anchors"
+
+
+@pytest.mark.parametrize("side", ["head", "tail"])
+def test_edge_anchor_revision_head_and_tail_success_with_real_grid_phase(tmp_path: Path, side: str) -> None:
+    """Recover owning-core head/tail edge token with strict inward owning anchor revision and exact phase offsets."""
+    waveform = np.arange(80000, dtype=np.float32) / 80000.0
+    if side == "head":
+        # Mirrors MC span-8 (24 mod 80) + span-9 (0 mod 80): split at 2000ms (32000 samples).
+        # Window [1304, 2640] has 24ms phase offset relative to span-1; Nagisa retry separates 'な、ん、...'.
+        art = _two_span_edge_artifact(
+            tmp_path,
+            span0_units=(
+                RawTiming("span-0/timing-0", "な", 1.304, 1.384),
+                RawTiming("span-0/timing-1", "ん", 1.384, 1.464),
+                RawTiming("span-0/timing-2", "だろう", 1.464, 1.784),
+            ),
+            span1_units=(
+                RawTiming("span-1/timing-0", "一", 0.0, 0.0),
+                RawTiming("span-1/timing-1", "つ", 0.0, 0.32),
+                RawTiming("span-1/timing-2", "に", 0.32, 0.48),
+                RawTiming("span-1/timing-3", "なれ", 0.48, 0.64),
+            ),
+            effective=[
+                TimedUnit("な", 1304, 1384),
+                TimedUnit("ん", 1384, 1464),
+                TimedUnit("だろう", 1464, 1784),
+                TimedUnit("つ", 2000, 2320),
+                TimedUnit("に", 2320, 2480),
+                TimedUnit("なれ", 2480, 2640),
+            ],
+            links=(
+                ("span-0/timing-0",),
+                ("span-0/timing-1",),
+                ("span-0/timing-2",),
+                ("span-1/timing-1",),
+                ("span-1/timing-2",),
+                ("span-1/timing-3",),
+            ),
+            split_sample=32000,
+            metadata={"refinement": {"speech_intervals_ms": [[1250, 1950], [2050, 2700]]}},
+        )
+        calls: list[tuple[int, str]] = []
+
+        def fake_aligner(local_wave: np.ndarray, sr: int, text: str, lang: str) -> tuple[LocalTimedUnit, ...]:
+            assert sr == 16000 and lang == "Japanese"
+            calls.append((len(local_wave), text))
+            if text == "んだろう一つに":
+                # step=1 collapses 'ん' -> proceeds to step=2
+                return (
+                    LocalTimedUnit("ん", 0.0, 0.0),
+                    LocalTimedUnit("だろう", 0.08, 0.40),
+                    LocalTimedUnit("一", 0.64, 0.72),
+                    LocalTimedUnit("つ", 0.72, 0.88),
+                    LocalTimedUnit("に", 0.88, 1.12),
+                )
+            if text == "なんだろう一つになれ":
+                # Nagisa merges な+ん -> なん, triggers separator retry
+                return (
+                    LocalTimedUnit("なん", 0.0, 0.16),
+                    LocalTimedUnit("だろう", 0.16, 0.48),
+                    LocalTimedUnit("一", 0.72, 0.80),
+                    LocalTimedUnit("つ", 0.80, 0.96),
+                    LocalTimedUnit("に", 0.96, 1.20),
+                    LocalTimedUnit("なれ", 1.20, 1.36),
+                )
+            assert text == "な、ん、だろう、一、つ、に、なれ"
+            expected_wave = waveform[round(1.304 * 16000) : round(2.640 * 16000)]
+            assert np.array_equal(local_wave, expected_wave)
+            return (
+                LocalTimedUnit("な", 0.0, 0.08),
+                LocalTimedUnit("ん", 0.08, 0.16),
+                LocalTimedUnit("だろう", 0.16, 0.48),
+                LocalTimedUnit("一", 0.72, 0.80),  # [2024, 2104] (on 24 mod 80 grid, NO clamping to 2000!)
+                LocalTimedUnit("つ", 0.80, 0.96),  # [2104, 2264] (subinterval, delta [+104, -56])
+                LocalTimedUnit("に", 0.96, 1.20),  # [2264, 2504] (drift <= 56ms)
+                LocalTimedUnit("なれ", 1.20, 1.28),  # [2504, 2584] (drift <= 56ms)
+            )
+
+        rec = recover_artifact(
+            art,
+            waveform,
+            fake_aligner,
+            policy=RecoveryPolicy(context_tokens=2, max_anchor_shift_ms=480, edge_anchor_revision=True),
+        )
+        assert len(calls) == 3
+        assert [u.id for u in rec.effective_units] == [
+            "unit-0",
+            "unit-1",
+            "unit-2",
+            "recovered:span-1/timing-0",
+            "unit-3",
+            "unit-4",
+            "unit-5",
+        ]
+        # Exact model-returned times preserved on 24 mod 80 grid without clamping.
+        assert rec.effective_units[3].timing == TimedUnit("一", 2024, 2104, None)
+        assert rec.effective_units[4].timing == TimedUnit("つ", 2104, 2264, None)
+        # All other units byte-identical.
+        assert rec.effective_units[0] == art.effective_units[0]
+        assert rec.effective_units[1] == art.effective_units[1]
+        assert rec.effective_units[2] == art.effective_units[2]
+        assert rec.effective_units[5] == art.effective_units[4]
+        assert rec.effective_units[6] == art.effective_units[5]
+        audit = rec.to_transcript().metadata["recovery"]
+        assert audit["summary"]["edge_anchor_accepted_groups"] == 1
+        assert audit["summary"]["edge_anchor_accepted_raw_units"] == 1
+        assert audit["summary"]["revised_anchor_count"] == 1
+        assert audit["revised_anchors"][0]["effective_id"] == "unit-3"
+        assert audit["revised_anchors"][0]["before_ms"] == [2000, 2320]
+        assert audit["revised_anchors"][0]["after_ms"] == [2104, 2264]
+        assert {(i.code, i.target) for i in rec.issues} == {("invalid-interval", "span-1/timing-0")}
+    else:
+        # Tail mirror: span-0 [0, 2000] (0 mod 80), span-1 [2000, 5000] (24 mod 80 via start 2.024).
+        art = _two_span_edge_artifact(
+            tmp_path,
+            span0_units=(
+                RawTiming("span-0/timing-0", "ちょっと", 1.20, 1.44),
+                RawTiming("span-0/timing-1", "待っ", 1.44, 1.92),
+                RawTiming("span-0/timing-2", "て", 1.92, 1.92),
+            ),
+            span1_units=(
+                RawTiming("span-1/timing-0", "次", 0.24, 0.48),
+                RawTiming("span-1/timing-1", "へ", 0.48, 0.64),
+            ),
+            effective=[
+                TimedUnit("ちょっと", 1200, 1440),
+                TimedUnit("待っ", 1440, 1920),
+                TimedUnit("次", 2240, 2480),
+                TimedUnit("へ", 2480, 2640),
+            ],
+            links=(("span-0/timing-0",), ("span-0/timing-1",), ("span-1/timing-0",), ("span-1/timing-1",)),
+            split_sample=32000,
+            metadata={"refinement": {"speech_intervals_ms": [[1150, 2000], [2200, 2700]]}},
+        )
+
+        def fake_tail_aligner(local_wave: np.ndarray, sr: int, text: str, lang: str) -> tuple[LocalTimedUnit, ...]:
+            assert text == "ちょっと待って次へ"
+            expected_wave = waveform[round(1.20 * 16000) : round(2.64 * 16000)]
+            assert np.array_equal(local_wave, expected_wave)
+            return (
+                LocalTimedUnit("ちょっと", 0.0, 0.24),
+                LocalTimedUnit("待っ", 0.24, 0.56),  # [1440, 1760] (delta [0, -160])
+                LocalTimedUnit("て", 0.56, 0.72),  # [1760, 1920] (strictly in span-0 core [0, 2000])
+                LocalTimedUnit("次", 1.04, 1.28),
+                LocalTimedUnit("へ", 1.28, 1.44),
+            )
+
+        rec = recover_artifact(
+            art,
+            waveform,
+            fake_tail_aligner,
+            policy=RecoveryPolicy(context_tokens=1, max_anchor_shift_ms=480, edge_anchor_revision=True),
+        )
+        assert [u.id for u in rec.effective_units] == [
+            "unit-0",
+            "unit-1",
+            "recovered:span-0/timing-2",
+            "unit-2",
+            "unit-3",
+        ]
+        assert rec.effective_units[1].timing == TimedUnit("待っ", 1440, 1760, None)
+        assert rec.effective_units[2].timing == TimedUnit("て", 1760, 1920, None)
+        assert rec.effective_units[3] == art.effective_units[2]
+        assert {(i.code, i.target) for i in rec.issues} == {("invalid-interval", "span-0/timing-2")}
+
+    # Portable serialization roundtrip validates cleanly.
+    from simpleasr.artifacts import artifact_from_dict
+
+    assert artifact_from_dict(rec.to_dict()) == rec
+
+
+def test_edge_anchor_revision_rejects_ownership_violations_and_artifact_contract(tmp_path: Path) -> None:
+    """Reject cross-core ownership violations, cross-anchor revision, non-contiguous cores, and skipped tokens."""
+    waveform = np.zeros(80000, dtype=np.float32)
+    art = _two_span_edge_artifact(
+        tmp_path,
+        span0_units=(
+            RawTiming("span-0/timing-0", "た", 1.36, 1.52),
+            RawTiming("span-0/timing-1", "です", 1.52, 1.84),
+        ),
+        span1_units=(
+            RawTiming("span-1/timing-0", "一", 0.0, 0.0),
+            RawTiming("span-1/timing-1", "つ", 0.0, 0.32),
+            RawTiming("span-1/timing-2", "に", 0.32, 0.48),
+        ),
+        effective=[
+            TimedUnit("た", 1360, 1520),
+            TimedUnit("です", 1520, 1840),
+            TimedUnit("つ", 2000, 2320),
+            TimedUnit("に", 2320, 2480),
+        ],
+        links=(("span-0/timing-0",), ("span-0/timing-1",), ("span-1/timing-1",), ("span-1/timing-2",)),
+        split_sample=32000,
+        metadata={"refinement": {"speech_intervals_ms": [[1300, 2550]]}},
+    )
+    policy = RecoveryPolicy(context_tokens=1, max_anchor_shift_ms=480, edge_anchor_revision=True)
+
+    # 1. Recovered token crosses into adjoining span-0 core ([1920, 2080] starts < 2000ms) -> REJECT, no clamping!
+    rec_cross_core = recover_artifact(
+        art,
+        waveform,
+        lambda *_: (
+            LocalTimedUnit("た", 0.0, 0.16),
+            LocalTimedUnit("です", 0.16, 0.48),
+            LocalTimedUnit("一", 0.56, 0.72),  # [1920, 2080] -> 1920 < 2000 owning core!
+            LocalTimedUnit("つ", 0.72, 0.96),
+            LocalTimedUnit("に", 0.96, 1.12),
+        ),
+        policy=policy,
+    )
+    assert rec_cross_core.effective_units == art.effective_units
+    assert rec_cross_core.to_transcript().metadata["recovery"]["groups"][0]["reason"] == (
+        "recovered-token-outside-owning-core"
+    )
+
+    # 2. Cross-span anchor shifts > 240ms (trying to revise cross-span anchor instead of owning) -> REJECT!
+    rec_cross_rev = recover_artifact(
+        art,
+        waveform,
+        lambda *_: (
+            LocalTimedUnit("た", 0.0, 0.16),
+            LocalTimedUnit("です", 0.16, 0.24),  # [1520, 1600], -240ms? make it -260ms -> [1520, 1580]
+            LocalTimedUnit("一", 0.64, 0.72),
+            LocalTimedUnit("つ", 0.72, 0.96),
+            LocalTimedUnit("に", 0.96, 1.12),
+        ),
+        policy=RecoveryPolicy(
+            context_tokens=1, max_anchor_shift_ms=480, anchor_tolerance_ms=160, edge_anchor_revision=True
+        ),
+    )
+    assert rec_cross_rev.effective_units == art.effective_units
+    assert rec_cross_rev.to_transcript().metadata["recovery"]["groups"][0]["reason"] == (
+        "cross-anchor-drift-over-tolerance"
+    )
+
+    # 3. AcousticArtifact.with_recovered_units contract guards:
+    u0, u1, u2, u3 = art.effective_units
+    valid_new = EffectiveUnit("recovered:span-1/timing-0", TimedUnit("一", 2000, 2080), ("span-1/timing-0",), "word")
+    valid_rev_own = EffectiveUnit(u2.id, TimedUnit("つ", 2080, 2320), u2.raw_ids, "word")
+    # 3a. Default allow_cross_span_edge=False still rejects cross-span bracketing!
+    with pytest.raises(ValueError, match="contiguous same-span"):
+        art.with_recovered_units(
+            (u0, u1, valid_new, valid_rev_own, u3),
+            {"ok": True},
+            revised_anchor_ids=frozenset({u2.id}),
+        )
+    # 3b. allow_cross_span_edge=True rejects revising cross-span anchor u1!
+    rev_cross = EffectiveUnit(u1.id, TimedUnit("です", 1520, 1760), u1.raw_ids, "word")
+    with pytest.raises(ValueError):
+        art.with_recovered_units(
+            (u0, rev_cross, valid_new, valid_rev_own, u3),
+            {"ok": True},
+            revised_anchor_ids=frozenset({u1.id, u2.id}),
+            allow_cross_span_edge=True,
+        )
+    # 3c. allow_cross_span_edge=True rejects edge recovered unit outside owning core!
+    out_of_core_new = EffectiveUnit(
+        "recovered:span-1/timing-0", TimedUnit("一", 1920, 2080), ("span-1/timing-0",), "word"
+    )
+    with pytest.raises(ValueError, match="outside its owning span|outside its source span"):
+        art.with_recovered_units(
+            (u0, u1, out_of_core_new, valid_rev_own, u3),
+            {"ok": True},
+            revised_anchor_ids=frozenset({u2.id}),
+            allow_cross_span_edge=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "meta, expected_reason",
+    [
+        (None, "speech-evidence-unavailable"),
+        ({"refinement": {"abstained": True, "speech_intervals_ms": [[1300, 2550]]}}, "speech-evidence-unavailable"),
+        ({"refinement": {"speech_intervals_ms": "invalid"}}, "speech-evidence-unavailable"),
+        ({"refinement": {"speech_intervals_ms": []}}, "speech-absent-in-edge-envelope"),
+        ({"refinement": {"speech_intervals_ms": [[1300, 1950]]}}, "speech-absent-in-edge-envelope"),
+        ({"refinement": {"speech_intervals_ms": [[1300, 1950], [2160, 2550]]}}, "recovered-token-speech-absent"),
+        ({"refinement": {"speech_intervals_ms": [[1300, 2100]]}}, "revised-anchor-speech-absent"),
+    ],
+)
+def test_edge_anchor_revision_requires_valid_speech_regardless_of_optional_flag(
+    tmp_path: Path, meta: dict | None, expected_reason: str
+) -> None:
+    waveform = np.zeros(80000, dtype=np.float32)
+    art = _two_span_edge_artifact(
+        tmp_path,
+        span0_units=(
+            RawTiming("span-0/timing-0", "た", 1.36, 1.52),
+            RawTiming("span-0/timing-1", "です", 1.52, 1.84),
+        ),
+        span1_units=(
+            RawTiming("span-1/timing-0", "一", 0.0, 0.0),
+            RawTiming("span-1/timing-1", "つ", 0.0, 0.32),
+            RawTiming("span-1/timing-2", "に", 0.32, 0.48),
+        ),
+        effective=[
+            TimedUnit("た", 1360, 1520),
+            TimedUnit("です", 1520, 1840),
+            TimedUnit("つ", 2000, 2320),
+            TimedUnit("に", 2320, 2480),
+        ],
+        links=(("span-0/timing-0",), ("span-0/timing-1",), ("span-1/timing-1",), ("span-1/timing-2",)),
+        split_sample=32000,
+        metadata=meta,
+    )
+
+    def aligner(*_args):
+        if expected_reason in ("speech-evidence-unavailable", "speech-absent-in-edge-envelope"):
+            pytest.fail(f"{expected_reason} must screen out before aligner")
+        return (
+            LocalTimedUnit("た", 0.0, 0.16),
+            LocalTimedUnit("です", 0.16, 0.48),
+            LocalTimedUnit("一", 0.64, 0.76),  # [2000, 2120]
+            LocalTimedUnit("つ", 0.76, 0.96),  # [2120, 2320]
+            LocalTimedUnit("に", 0.96, 1.12),
+        )
+
+    rec = recover_artifact(
+        art,
+        waveform,
+        aligner,
+        policy=RecoveryPolicy(
+            context_tokens=1,
+            max_anchor_shift_ms=480,
+            require_speech_when_available=False,
+            edge_anchor_revision=True,
+        ),
+    )
+    assert rec.effective_units == art.effective_units
+    audit = rec.to_transcript().metadata["recovery"]
+    assert audit["summary"]["accepted_raw_units"] == 0
+    assert audit["groups"][0]["reason"] == expected_reason
+
+
+def test_edge_anchor_revision_screens_out_multi_token_tail_without_speech_for_all_tokens(tmp_path: Path) -> None:
+    """Mirrors MC span-0 tail ('あれ','あれ'): VAD ends at 1998ms, revised anchor leaves <80ms VAD -> impossible."""
+    waveform = np.zeros(80000, dtype=np.float32)
+    art = _two_span_edge_artifact(
+        tmp_path,
+        span0_units=(
+            RawTiming("span-0/timing-0", "バグ", 1.76, 1.84),
+            RawTiming("span-0/timing-1", "ね", 1.84, 2.00),
+            RawTiming("span-0/timing-2", "あれ", 2.00, 2.00),
+            RawTiming("span-0/timing-3", "あれ", 2.00, 2.00),
+        ),
+        span1_units=(
+            RawTiming("span-1/timing-0", "びっくり", 0.50, 0.74),
+            RawTiming("span-1/timing-1", "びっくり", 0.80, 1.04),
+        ),
+        effective=[
+            TimedUnit("バグ", 1760, 1840),
+            TimedUnit("ね", 1840, 2000),
+            TimedUnit("びっくり", 3500, 3740),
+            TimedUnit("びっくり", 3800, 4040),
+        ],
+        links=(("span-0/timing-0",), ("span-0/timing-1",), ("span-1/timing-0",), ("span-1/timing-1",)),
+        split_sample=48000,  # core [0, 3000]
+        metadata={"refinement": {"speech_intervals_ms": [[1700, 1998], [3450, 4100]]}},
+    )
+    rec = recover_artifact(
+        art,
+        waveform,
+        lambda *_: pytest.fail("speech-infeasible multi-token edge group must screen out before aligner"),
+        policy=RecoveryPolicy(context_tokens=2, max_anchor_shift_ms=480, edge_anchor_revision=True),
+    )
+    assert rec.effective_units == art.effective_units
+    assert rec.to_transcript().metadata["recovery"]["groups"][0]["reason"] == "speech-absent-in-edge-envelope"
+
+
+@pytest.mark.parametrize(
+    "case, pred_own, pred_omitted, pred_extra, max_shift, tol, expected_accept, expected_reason",
+    [
+        # Head owning anchor 'つ' orig [2000, 2560] in window [1360, 2720] (local [0.64, 1.20]).
+        # Outer endpoint -160ms (>80), inner +80ms (<=80) -> REJECT anchor-shift-over-limit!
+        ("outer_over_shift", (0.72, 1.04), (0.64, 0.72), (1.20, 1.36), 80, 240, False, "anchor-shift-over-limit"),
+        # Exact boundary: inner +80ms == 80, outer -80ms == 80 -> ACCEPT!
+        ("exact_bounds", (0.72, 1.12), (0.64, 0.72), (1.20, 1.36), 80, 240, True, None),
+        # Outer endpoint -60ms (> tol=40, <= max_shift=80) -> REJECT outer tolerance!
+        (
+            "outer_over_tol",
+            (0.72, 1.14),
+            (0.64, 0.72),
+            (1.20, 1.36),
+            80,
+            40,
+            False,
+            "anchor-outer-boundary-drift-over-tolerance",
+        ),
+        # Outward expansion past orig_end (+80ms) -> REJECT (no clipping)!
+        ("outward_expand", (0.72, 1.28), (0.64, 0.72), (1.28, 1.36), 480, 240, False, "anchor-revision-out-of-bounds"),
+        # Out-of-window last token (+24ms past 2720) -> REJECT, no clamping!
+        (
+            "out_of_window",
+            (0.72, 1.12),
+            (0.64, 0.72),
+            (1.20, 1.384),
+            480,
+            240,
+            False,
+            "invalid-or-out-of-window-interval",
+        ),
+        # Recovered token < 80ms -> REJECT!
+        ("omitted_too_short", (0.70, 1.12), (0.64, 0.70), (1.20, 1.36), 480, 240, False, "recovered-token-too-short"),
+        # Revised anchor < 80ms (delta=[+460,-40] <= 480ms, dur=60ms < 80ms) -> REJECT!
+        ("revised_too_short", (1.10, 1.16), (0.64, 1.10), (1.20, 1.36), 480, 240, False, "revised-anchor-too-short"),
+        # Zero-duration / fabricated time check -> REJECT!
+        (
+            "zero_duration",
+            (0.72, 1.12),
+            (0.64, 0.64),
+            (1.20, 1.36),
+            480,
+            240,
+            False,
+            "invalid-or-out-of-window-interval",
+        ),
+    ],
+)
+def test_edge_anchor_revision_bounds_no_clamping_and_no_fabricated_times(
+    tmp_path: Path,
+    case: str,
+    pred_own: tuple[float, float],
+    pred_omitted: tuple[float, float],
+    pred_extra: tuple[float, float],
+    max_shift: int,
+    tol: int,
+    expected_accept: bool,
+    expected_reason: str | None,
+) -> None:
+    waveform = np.zeros(80000, dtype=np.float32)
+    art = _two_span_edge_artifact(
+        tmp_path,
+        span0_units=(
+            RawTiming("span-0/timing-0", "た", 1.36, 1.52),
+            RawTiming("span-0/timing-1", "です", 1.52, 1.84),
+        ),
+        span1_units=(
+            RawTiming("span-1/timing-0", "一", 0.0, 0.0),
+            RawTiming("span-1/timing-1", "つ", 0.0, 0.56),
+            RawTiming("span-1/timing-2", "に", 0.56, 0.72),
+        ),
+        effective=[
+            TimedUnit("た", 1360, 1520),
+            TimedUnit("です", 1520, 1840),
+            TimedUnit("つ", 2000, 2560),
+            TimedUnit("に", 2560, 2720),
+        ],
+        links=(("span-0/timing-0",), ("span-0/timing-1",), ("span-1/timing-1",), ("span-1/timing-2",)),
+        split_sample=32000,
+        metadata={"refinement": {"speech_intervals_ms": [[1300, 2800]]}},
+    )
+    returned = (
+        LocalTimedUnit("た", 0.0, 0.16),
+        LocalTimedUnit("です", 0.16, 0.48),
+        LocalTimedUnit("一", pred_omitted[0], pred_omitted[1]),
+        LocalTimedUnit("つ", pred_own[0], pred_own[1]),
+        LocalTimedUnit("に", pred_extra[0], pred_extra[1]),
+    )
+    rec = recover_artifact(
+        art,
+        waveform,
+        lambda *_: returned,
+        policy=RecoveryPolicy(
+            context_tokens=1,
+            max_anchor_shift_ms=max_shift,
+            anchor_tolerance_ms=tol,
+            edge_anchor_revision=True,
+        ),
+    )
+    audit = rec.to_transcript().metadata["recovery"]
+    if expected_accept:
+        assert audit["summary"]["edge_anchor_accepted_raw_units"] == 1
+        assert audit["summary"]["revised_anchor_count"] == 1
+    else:
+        assert rec.effective_units == art.effective_units
+        assert audit["summary"]["accepted_raw_units"] == 0
+        assert audit["groups"][0]["reason"] == expected_reason
+
+
+def test_edge_anchor_revision_screening_blocks_missing_inward_or_skipped_cross_tokens(tmp_path: Path) -> None:
+    """Missing extra inward anchor (radio span-4 tail) and adjacent unprojected token (MC span-7/8) screen out."""
+    waveform = np.zeros(80000, dtype=np.float32)
+    # 1. Missing extra inward anchor (only 1 owning anchor)
+    art_no_inward = _two_span_edge_artifact(
+        tmp_path,
+        span0_units=(
+            RawTiming("span-0/timing-0", "君", 1.20, 1.84),
+            RawTiming("span-0/timing-1", "たち", 1.84, 1.84),
+        ),
+        span1_units=(
+            RawTiming("span-1/timing-0", "って", 0.16, 0.32),
+            RawTiming("span-1/timing-1", "こう", 0.32, 0.48),
+        ),
+        effective=[TimedUnit("君", 1200, 1840), TimedUnit("って", 2160, 2320), TimedUnit("こう", 2320, 2480)],
+        links=(("span-0/timing-0",), ("span-1/timing-0",), ("span-1/timing-1",)),
+        split_sample=32000,
+        metadata={"refinement": {"speech_intervals_ms": [[1100, 2600]]}},
+    )
+    rec1 = recover_artifact(
+        art_no_inward,
+        waveform,
+        lambda *_: pytest.fail("must screen out without extra inward anchor"),
+        policy=RecoveryPolicy(context_tokens=2, max_anchor_shift_ms=480, edge_anchor_revision=True),
+    )
+    assert rec1.to_transcript().metadata["recovery"]["groups"][0]["reason"] == "no-extra-inward-owning-anchor"
+
+    # 2. Adjacent unprojected token on adjoining span blocks cross-core context
+    art_skipped = _two_span_edge_artifact(
+        tmp_path,
+        span0_units=(
+            RawTiming("span-0/timing-0", "嬉しい", 1.20, 1.60),
+            RawTiming("span-0/timing-1", "です", 1.60, 1.60),
+        ),
+        span1_units=(
+            RawTiming("span-1/timing-0", "ああ", 0.0, 0.0),
+            RawTiming("span-1/timing-1", "次", 0.0, 0.32),
+            RawTiming("span-1/timing-2", "へ", 0.32, 0.48),
+        ),
+        effective=[TimedUnit("嬉しい", 1200, 1600), TimedUnit("次", 2000, 2320), TimedUnit("へ", 2320, 2480)],
+        links=(("span-0/timing-0",), ("span-1/timing-1",), ("span-1/timing-2",)),
+        split_sample=32000,
+        metadata={"refinement": {"speech_intervals_ms": [[1100, 2600]]}},
+    )
+    rec2 = recover_artifact(
+        art_skipped,
+        waveform,
+        lambda *_: pytest.fail("adjacent unprojected tokens must screen out"),
+        policy=RecoveryPolicy(context_tokens=2, max_anchor_shift_ms=480, edge_anchor_revision=True),
+    )
+    reasons = {g["omitted_raw_ids"][0]: g["reason"] for g in rec2.to_transcript().metadata["recovery"]["groups"]}
+    assert reasons["span-1/timing-0"] == "no-contiguous-cross-span-anchor"
+
+
+def test_edge_anchor_revision_protects_prior_r5_r6_and_symmetric_conflict_abstention(tmp_path: Path) -> None:
+    """Protect all Phase 1 (R5) & Phase 2 (R6) references/revisions and abstain on Phase 3 self-conflicts."""
+    waveform = np.zeros(96000, dtype=np.float32)
+
+    # 1. Phase 1 (R5) recovers between unit-3 ('に') and unit-4 ('なれ') referencing unit-2 ('つ') as context;
+    # Phase 3 tries to revise unit-2 -> REJECT!
+    art_r5_ctx_conflict = _two_span_edge_artifact(
+        tmp_path,
+        span0_units=(
+            RawTiming("span-0/timing-0", "た", 1.36, 1.52),
+            RawTiming("span-0/timing-1", "です", 1.52, 1.84),
+        ),
+        span1_units=(
+            RawTiming("span-1/timing-0", "一", 0.0, 0.0),  # Phase 3 edge (wants to revise 'つ' unit-2)
+            RawTiming("span-1/timing-1", "つ", 0.0, 0.32),  # unit-2 (used as R5 left context!)
+            RawTiming("span-1/timing-2", "に", 0.32, 0.48),  # unit-3
+            RawTiming("span-1/timing-3", "も", 0.72, 0.72),  # Phase 1 R5 gap [2480, 2880]
+            RawTiming("span-1/timing-4", "なれ", 0.88, 1.12),  # unit-4
+            RawTiming("span-1/timing-5", "て", 1.12, 1.28),  # unit-5
+        ),
+        effective=[
+            TimedUnit("た", 1360, 1520),
+            TimedUnit("です", 1520, 1840),
+            TimedUnit("つ", 2000, 2320),
+            TimedUnit("に", 2320, 2480),
+            TimedUnit("なれ", 2880, 3120),
+            TimedUnit("て", 3120, 3280),
+        ],
+        links=(
+            ("span-0/timing-0",),
+            ("span-0/timing-1",),
+            ("span-1/timing-1",),
+            ("span-1/timing-2",),
+            ("span-1/timing-4",),
+            ("span-1/timing-5",),
+        ),
+        split_sample=32000,
+        total_samples=96000,
+        metadata={"refinement": {"speech_intervals_ms": [[1300, 3400]]}},
+    )
+
+    def aligner_r5_conflict(_w, _sr, text: str, _lang: str):
+        if text == "にもなれ":
+            # Force R5 context retry k=1 so 'つ' (unit-2) becomes a referenced R5 anchor!
+            return (
+                LocalTimedUnit("に", 0.0, 0.16),
+                LocalTimedUnit("も", 0.24, 0.24),
+                LocalTimedUnit("なれ", 0.40, 0.64),
+            )
+        if text == "つにもなれて":
+            return (
+                LocalTimedUnit("つ", 0.0, 0.32),
+                LocalTimedUnit("に", 0.32, 0.48),
+                LocalTimedUnit("も", 0.64, 0.80),
+                LocalTimedUnit("なれ", 0.88, 1.12),
+                LocalTimedUnit("て", 1.12, 1.28),
+            )
+        assert text == "たです一つに"
+        return (
+            LocalTimedUnit("た", 0.0, 0.16),
+            LocalTimedUnit("です", 0.16, 0.48),
+            LocalTimedUnit("一", 0.64, 0.72),
+            LocalTimedUnit("つ", 0.72, 0.96),
+            LocalTimedUnit("に", 0.96, 1.12),
+        )
+
+    rec_p = recover_artifact(
+        art_r5_ctx_conflict,
+        waveform,
+        aligner_r5_conflict,
+        policy=RecoveryPolicy(context_tokens=1, max_anchor_shift_ms=480, edge_anchor_revision=True),
+    )
+    assert [u.id for u in rec_p.effective_units if u.id.startswith("recovered:")] == ["recovered:span-1/timing-3"]
+    assert next(u for u in rec_p.effective_units if u.id == "unit-2").timing == TimedUnit("つ", 2000, 2320)
+    audit_p = rec_p.to_transcript().metadata["recovery"]
+    assert audit_p["summary"]["edge_anchor_conflict_rejected_groups"] == 1
+    edge_g = next(g for g in audit_p["groups"] if g["omitted_raw_ids"] == ["span-1/timing-0"])
+    assert edge_g["reason"] == "anchor-conflict-with-prior-recovery"
+    assert edge_g["conflict_anchor_effective_ids"] == ["unit-2"]
+
+    # 2. Symmetric abstention between two Phase 3 edge groups on opposite ends of a 2-anchor middle span!
+    # span-0 ends with [た, です]; span-1 = [一(0), つ, に, て(0)]; span-2 starts with [次, へ].
+    # Edge 1 (span-1 head) revises 'つ' and references 'に'; Edge 2 (span-1 tail) revises 'に' and references 'つ'!
+    timeline = AudioTimeline(16000, 96000)
+    audio = AudioSource("source-1", "audio-1", tmp_path / "audio.wav", timeline)
+    sp0 = RawSpan(
+        "span-0",
+        "たです",
+        "Japanese",
+        "model-input",
+        "word",
+        (RawTiming("span-0/timing-0", "た", 1.36, 1.52), RawTiming("span-0/timing-1", "です", 1.52, 1.84)),
+        window=AudioWindow("audio-1", SampleRange(0, 32000), SampleRange(0, 32000)),
+        cut_reason="vad-pause",
+    )
+    sp1 = RawSpan(
+        "span-1",
+        "一つにて",
+        "Japanese",
+        "model-input",
+        "word",
+        (
+            RawTiming("span-1/timing-0", "一", 0.0, 0.0),
+            RawTiming("span-1/timing-1", "つ", 0.0, 0.40),
+            RawTiming("span-1/timing-2", "に", 0.40, 0.80),
+            RawTiming("span-1/timing-3", "て", 0.80, 0.80),
+        ),
+        window=AudioWindow("audio-1", SampleRange(32000, 48000), SampleRange(32000, 48000)),
+        cut_reason="vad-pause",
+    )
+    sp2 = RawSpan(
+        "span-2",
+        "次へ",
+        "Japanese",
+        "model-input",
+        "word",
+        (RawTiming("span-2/timing-0", "次", 0.16, 0.40), RawTiming("span-2/timing-1", "へ", 0.40, 0.64)),
+        window=AudioWindow("audio-1", SampleRange(48000, 96000), SampleRange(48000, 96000)),
+        cut_reason="source-end",
+    )
+    cfg = AppConfig(engine="qwen3-asr")
+    cfg.inference.device = "cpu"
+    plan = resolve_execution_plan(cfg, tmp_path)
+    art_sym = AcousticArtifact.from_result(
+        audio,
+        Transcript(
+            "qwen3-asr-1.7b",
+            "Japanese",
+            "たです一つにて次へ",
+            [
+                TimedUnit("た", 1360, 1520),
+                TimedUnit("です", 1520, 1840),
+                TimedUnit("つ", 2000, 2400),
+                TimedUnit("に", 2400, 2800),
+                TimedUnit("次", 3160, 3400),
+                TimedUnit("へ", 3400, 3640),
+            ],
+            {"refinement": {"speech_intervals_ms": [[1300, 3700]]}},
+        ),
+        EvidenceBundle(
+            (sp0, sp1, sp2),
+            (
+                ("span-0/timing-0",),
+                ("span-0/timing-1",),
+                ("span-1/timing-1",),
+                ("span-1/timing-2",),
+                ("span-2/timing-0",),
+                ("span-2/timing-1",),
+            ),
+        ),
+        plan=plan,
+        device="cpu",
+    )
+
+    def aligner_sym(_w, _sr, text: str, _lang: str):
+        if text == "たです一つに":
+            # Revises 'つ' [2000,2400] -> [2160,2400], references 'に'
+            return (
+                LocalTimedUnit("た", 0.0, 0.16),
+                LocalTimedUnit("です", 0.16, 0.48),
+                LocalTimedUnit("一", 0.64, 0.80),
+                LocalTimedUnit("つ", 0.80, 1.04),
+                LocalTimedUnit("に", 1.04, 1.44),
+            )
+        assert text == "つにて次へ"
+        # Revises 'に' [2400,2800] -> [2400,2640], references 'つ'
+        return (
+            LocalTimedUnit("つ", 0.0, 0.40),
+            LocalTimedUnit("に", 0.40, 0.64),
+            LocalTimedUnit("て", 0.64, 0.80),
+            LocalTimedUnit("次", 1.16, 1.40),
+            LocalTimedUnit("へ", 1.40, 1.64),
+        )
+
+    rec_sym = recover_artifact(
+        art_sym,
+        waveform,
+        aligner_sym,
+        policy=RecoveryPolicy(context_tokens=1, max_anchor_shift_ms=480, edge_anchor_revision=True),
+    )
+    assert rec_sym.effective_units == art_sym.effective_units
+    audit_sym = rec_sym.to_transcript().metadata["recovery"]
+    assert audit_sym["summary"]["accepted_raw_units"] == 0
+    assert audit_sym["summary"]["edge_anchor_conflict_rejected_groups"] == 2
+    assert all(g["reason"] == "conflicting-edge-anchor-revision" for g in audit_sym["groups"])
+
+
+def test_cli_recover_artifact_edge_anchor_revision_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    parser = cli.build_parser()
+    parsed_default = parser.parse_args(
+        [
+            "recover-artifact",
+            "in.acoustic.json",
+            "--media",
+            "in.wav",
+            "--acoustic-json",
+            "out.acoustic.json",
+            "-o",
+            "out.ass",
+        ]
+    )
+    assert parsed_default.edge_anchor_revision is False
+
+    parsed_enabled = parser.parse_args(
+        [
+            "recover-artifact",
+            "in.acoustic.json",
+            "--media",
+            "in.wav",
+            "--acoustic-json",
+            "out.acoustic.json",
+            "-o",
+            "out.ass",
+            "--context-tokens",
+            "3",
+            "--max-anchor-shift-ms",
+            "480",
+            "--edge-anchor-revision",
+        ]
+    )
+    assert parsed_enabled.edge_anchor_revision is True
+
+    # Verify cli.run forwards edge_anchor_revision=True to replay_recovery.
+    captured: dict[str, object] = {}
+
+    def fake_replay_recovery(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return 1, {"accepted_raw_units": 1, "accepted_groups": 1, "attempted_groups": 1, "revised_anchor_count": 1}
+
+    monkeypatch.setattr("simpleasr.pipeline.replay_recovery", fake_replay_recovery)
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text("{}", encoding="utf-8")
+    parsed_run = parser.parse_args(
+        [
+            "recover-artifact",
+            str(tmp_path / "in.acoustic.json"),
+            "--media",
+            str(tmp_path / "in.wav"),
+            "--acoustic-json",
+            str(tmp_path / "out.acoustic.json"),
+            "-o",
+            str(tmp_path / "out.ass"),
+            "-c",
+            str(cfg_path),
+            "--context-tokens",
+            "3",
+            "--max-anchor-shift-ms",
+            "480",
+            "--edge-anchor-revision",
+        ]
+    )
+    assert cli.run(parsed_run) == 0
+    assert captured["kwargs"]["edge_anchor_revision"] is True
+
+
+def test_edge_anchor_revision_tail_both_endpoint_bounds_and_r6_revised_reference_conflict(tmp_path: Path) -> None:
+    """Verify tail-side both-endpoint bounds and rejection when an edge group references a Phase 2 revised anchor."""
+    waveform = np.zeros(96000, dtype=np.float32)
+    # 1. Tail both-endpoint bounds: '待っ' orig [1440, 2000] in window [1200, 2640] (local [0.24, 0.80]).
+    art_tail = _two_span_edge_artifact(
+        tmp_path,
+        span0_units=(
+            RawTiming("span-0/timing-0", "ちょっと", 1.20, 1.44),
+            RawTiming("span-0/timing-1", "待っ", 1.44, 2.00),
+            RawTiming("span-0/timing-2", "て", 2.00, 2.00),
+        ),
+        span1_units=(
+            RawTiming("span-1/timing-0", "次", 0.24, 0.48),
+            RawTiming("span-1/timing-1", "へ", 0.48, 0.64),
+        ),
+        effective=[
+            TimedUnit("ちょっと", 1200, 1440),
+            TimedUnit("待っ", 1440, 2000),
+            TimedUnit("次", 2240, 2480),
+            TimedUnit("へ", 2480, 2640),
+        ],
+        links=(("span-0/timing-0",), ("span-0/timing-1",), ("span-1/timing-0",), ("span-1/timing-1",)),
+        split_sample=32000,
+        total_samples=96000,
+        metadata={"refinement": {"speech_intervals_ms": [[1150, 2700]]}},
+    )
+    # Outer +160ms (>80), inner -80ms (<=80) -> REJECT anchor-shift-over-limit!
+    rec_bad_outer = recover_artifact(
+        art_tail,
+        waveform,
+        lambda *_: (
+            LocalTimedUnit("ちょっと", 0.0, 0.24),
+            LocalTimedUnit("待っ", 0.40, 0.72),
+            LocalTimedUnit("て", 0.72, 0.80),
+            LocalTimedUnit("次", 1.04, 1.28),
+            LocalTimedUnit("へ", 1.28, 1.44),
+        ),
+        policy=RecoveryPolicy(
+            context_tokens=1, max_anchor_shift_ms=80, anchor_tolerance_ms=240, edge_anchor_revision=True
+        ),
+    )
+    assert rec_bad_outer.effective_units == art_tail.effective_units
+    assert rec_bad_outer.to_transcript().metadata["recovery"]["groups"][0]["reason"] == "anchor-shift-over-limit"
+
+    # Outer +80ms == 80, inner -80ms == 80 -> ACCEPT!
+    rec_ok = recover_artifact(
+        art_tail,
+        waveform,
+        lambda *_: (
+            LocalTimedUnit("ちょっと", 0.0, 0.24),
+            LocalTimedUnit("待っ", 0.32, 0.72),
+            LocalTimedUnit("て", 0.72, 0.80),
+            LocalTimedUnit("次", 1.04, 1.28),
+            LocalTimedUnit("へ", 1.28, 1.44),
+        ),
+        policy=RecoveryPolicy(
+            context_tokens=1, max_anchor_shift_ms=80, anchor_tolerance_ms=240, edge_anchor_revision=True
+        ),
+    )
+    assert [u.id for u in rec_ok.effective_units if u.id.startswith("recovered:")] == ["recovered:span-0/timing-2"]
+    assert rec_ok.effective_units[1].timing == TimedUnit("待っ", 1520, 1920, None)
+
+    # 2. Edge group referencing a Phase 2 (R6) revised anchor must abstain (anchor-conflict-with-prior-recovery).
+    art_r6_conflict = _two_span_edge_artifact(
+        tmp_path,
+        span0_units=(
+            RawTiming("span-0/timing-0", "D", 0.60, 0.80),
+            RawTiming("span-0/timing-1", "4", 0.80, 1.36),  # unit-1: revised by Phase 2!
+            RawTiming("span-0/timing-2", "DJ", 1.36, 1.36),  # Phase 2 anchor-gap
+            RawTiming("span-0/timing-3", "の", 1.36, 1.52),  # unit-2: referenced by Phase 2 AND Phase 3 cross!
+            RawTiming("span-0/timing-4", "一員", 1.52, 1.84),  # unit-3: Phase 3 cross imm
+        ),
+        span1_units=(
+            RawTiming("span-1/timing-0", "一", 0.0, 0.0),  # Phase 3 edge
+            RawTiming("span-1/timing-1", "つ", 0.0, 0.32),  # unit-4: owning imm
+            RawTiming("span-1/timing-2", "に", 0.32, 0.48),  # unit-5: owning extra
+        ),
+        effective=[
+            TimedUnit("D", 600, 800),
+            TimedUnit("4", 800, 1360),
+            TimedUnit("の", 1360, 1520),
+            TimedUnit("一員", 1520, 1840),
+            TimedUnit("つ", 2000, 2320),
+            TimedUnit("に", 2320, 2480),
+        ],
+        links=(
+            ("span-0/timing-0",),
+            ("span-0/timing-1",),
+            ("span-0/timing-3",),
+            ("span-0/timing-4",),
+            ("span-1/timing-1",),
+            ("span-1/timing-2",),
+        ),
+        split_sample=32000,
+        total_samples=96000,
+        metadata={"refinement": {"speech_intervals_ms": [[550, 2550]]}},
+    )
+
+    # Wait: let Phase 2 revise unit-2 ('の') [1360, 1520] -> [1440, 1520] while Phase 3 uses 'の' as cross ctx!
+    def r6_edge_aligner(_w, _sr, text: str, _lang: str):
+        if text == "D 4 DJの一員":
+            # Phase 2 revises 'の' [1360, 1520] -> [1440, 1520] (right anchor of DJ)
+            return (
+                LocalTimedUnit("D", 0.0, 0.20),
+                LocalTimedUnit("4", 0.20, 0.76),
+                LocalTimedUnit("DJ", 0.76, 0.84),
+                LocalTimedUnit("の", 0.84, 0.92),
+                LocalTimedUnit("一員", 0.92, 1.24),
+            )
+        assert text == "の一員一つに"
+        return (
+            LocalTimedUnit("の", 0.0, 0.16),
+            LocalTimedUnit("一員", 0.16, 0.48),
+            LocalTimedUnit("一", 0.64, 0.72),
+            LocalTimedUnit("つ", 0.72, 0.96),
+            LocalTimedUnit("に", 0.96, 1.12),
+        )
+
+    rec_r6c = recover_artifact(
+        art_r6_conflict,
+        waveform,
+        r6_edge_aligner,
+        policy=RecoveryPolicy(context_tokens=1, max_anchor_shift_ms=480, edge_anchor_revision=True),
+    )
+    assert [u.id for u in rec_r6c.effective_units if u.id.startswith("recovered:")] == ["recovered:span-0/timing-2"]
+    assert next(u for u in rec_r6c.effective_units if u.id == "unit-2").timing == TimedUnit("の", 1440, 1520, None)
+    assert next(u for u in rec_r6c.effective_units if u.id == "unit-4").timing == TimedUnit("つ", 2000, 2320, None)
+    edge_rec = next(
+        g for g in rec_r6c.to_transcript().metadata["recovery"]["groups"] if g["omitted_raw_ids"] == ["span-1/timing-0"]
+    )
+    assert edge_rec["reason"] == "anchor-conflict-with-prior-recovery"
+    assert edge_rec["conflict_anchor_effective_ids"] == ["unit-2"]

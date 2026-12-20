@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
 from math import isfinite
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal
 
 from .adapters.base import require_local_model
 from .artifacts import AcousticArtifact, AudioReference, EffectiveUnit
@@ -50,6 +50,7 @@ class RecoveryPolicy:
     require_speech_when_available: bool = True
     context_tokens: int = 0
     max_anchor_shift_ms: int = 0
+    edge_anchor_revision: bool = False
 
     def __post_init__(self) -> None:
         for name in (
@@ -73,12 +74,18 @@ class RecoveryPolicy:
             raise ValueError("recovery policy anchor_tolerance_ms must be non-negative")
         if type(self.require_speech_when_available) is not bool:
             raise ValueError("recovery policy require_speech_when_available must be true or false")
+        if type(self.edge_anchor_revision) is not bool:
+            raise ValueError("recovery policy edge_anchor_revision must be true or false")
         if not (0 <= self.context_tokens <= MAX_CONTEXT_TOKENS):
             raise ValueError(f"recovery policy context_tokens must be between 0 and {MAX_CONTEXT_TOKENS}")
         if not (0 <= self.max_anchor_shift_ms <= MAX_ANCHOR_SHIFT_MS):
             raise ValueError(f"recovery policy max_anchor_shift_ms must be between 0 and {MAX_ANCHOR_SHIFT_MS}")
         if self.max_anchor_shift_ms > 0 and self.context_tokens < 1:
             raise ValueError("recovery policy max_anchor_shift_ms > 0 requires context_tokens >= 1")
+        if self.edge_anchor_revision and (self.max_anchor_shift_ms == 0 or self.context_tokens < 1):
+            raise ValueError(
+                "recovery policy edge_anchor_revision requires max_anchor_shift_ms > 0 and context_tokens >= 1"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -634,7 +641,8 @@ def _screen_groups(
                 continue
             window = span.window
             if i == 0 or j >= len(units):
-                rejected_records.append({**base_record, "reason": "edge-no-bracket-anchors"})
+                if not policy.edge_anchor_revision:
+                    rejected_records.append({**base_record, "reason": "edge-no-bracket-anchors"})
                 i = j
                 continue
 
@@ -908,6 +916,676 @@ def _screen_groups(
     return eligible, rejected_records, total_zero_raw, total_groups
 
 
+@dataclass(frozen=True, slots=True)
+class _EdgeContextWindow:
+    context_step: int
+    side: Literal["head", "tail"]
+    cross_ctx_raw: tuple[RawTiming, ...]
+    cross_ctx_eff: tuple[EffectiveUnit, ...]
+    owning_extra_raw: tuple[RawTiming, ...]
+    owning_extra_eff: tuple[EffectiveUnit, ...]
+    slice_start_sample: int
+    slice_end_sample: int
+    window_start_ms: int
+    window_end_ms: int
+    expected_tokens: tuple[str, ...]
+    retry_text: str
+    omitted_start_pos: int
+    omitted_end_pos: int
+    owning_imm_pos: int
+    cross_imm_pos: int
+    immutable_anchors: tuple[tuple[int, EffectiveUnit, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _EdgeCandidateGroup:
+    span: RawSpan
+    adjoining_span: RawSpan
+    side: Literal["head", "tail"]
+    omitted: tuple[RawTiming, ...]
+    owning_imm_raw: RawTiming
+    owning_imm_eff_index: int
+    owning_imm_eff: EffectiveUnit
+    cross_imm_raw: RawTiming
+    cross_imm_eff_index: int
+    cross_imm_eff: EffectiveUnit
+    insert_after_eff_index: int
+    core_start_ms: int
+    core_end_ms: int
+    free_edge_ms: tuple[int, int]
+    revised_envelope_ms: tuple[int, int]
+    context_windows: tuple[_EdgeContextWindow, ...]
+
+
+@dataclass(slots=True)
+class _PendingEdgeAnchor:
+    cand: _EdgeCandidateGroup
+    cw: _EdgeContextWindow
+    retry_text: str
+    revision: _AnchorRevisionSpec
+    revised_eff_ids: frozenset[str]
+    referenced_eff_ids: frozenset[str]
+    new_units: list[EffectiveUnit]
+    recovered_audit: list[dict[str, Any]]
+    revised_anchor_audit: dict[str, Any]
+    record: dict[str, Any]
+
+
+def _valid_span_anchor(
+    span: RawSpan,
+    raw_index: int,
+    expected_eff_index: int | None,
+    effective: tuple[EffectiveUnit, ...],
+    raw_to_eff: dict[str, list[int]],
+    rate: int,
+) -> tuple[RawTiming, int, EffectiveUnit] | None:
+    if span.window is None or not (0 <= raw_index < len(span.units)):
+        return None
+    ru = span.units[raw_index]
+    if not _is_valid_positive_raw(ru):
+        return None
+    try:
+        span.window.source_sample(round(ru.start_s * rate))
+        span.window.source_sample(round(ru.end_s * rate))
+    except ValueError:
+        return None
+    eff_indices = raw_to_eff.get(ru.id, [])
+    if len(eff_indices) != 1:
+        return None
+    ei = eff_indices[0]
+    if expected_eff_index is not None and ei != expected_eff_index:
+        return None
+    eu = effective[ei]
+    if eu.raw_ids != (ru.id,):
+        return None
+    if not lexical_chars(ru.text) or lexical_chars(ru.text) != lexical_chars(eu.timing.text):
+        return None
+    if eu.timing.start_ms >= eu.timing.end_ms:
+        return None
+    return ru, ei, eu
+
+
+def _build_edge_context_windows(
+    span: RawSpan,
+    adj_span: RawSpan,
+    side: Literal["head", "tail"],
+    omitted: tuple[RawTiming, ...],
+    owning_imm_ri: int,
+    owning_imm_ei: int,
+    cross_imm_ri: int,
+    cross_imm_ei: int,
+    effective: tuple[EffectiveUnit, ...],
+    raw_to_eff: dict[str, list[int]],
+    rate: int,
+    sample_count: int,
+    policy: RecoveryPolicy,
+) -> tuple[tuple[_EdgeContextWindow, ...], bool]:
+    """Build progressive cross-core edge windows requiring >=1 extra inward owning anchor."""
+    assert span.window is not None and adj_span.window is not None
+    own_imm_ru = span.units[owning_imm_ri]
+    own_imm_eu = effective[owning_imm_ei]
+    cross_imm_ru = adj_span.units[cross_imm_ri]
+    cross_imm_eu = effective[cross_imm_ei]
+
+    # Collect contiguous extra inward owning anchors and extra cross-span anchors up to policy.context_tokens.
+    owning_extra: list[tuple[RawTiming, int, EffectiveUnit]] = []
+    cross_extra: list[tuple[RawTiming, int, EffectiveUnit]] = []
+    own_done = False
+    cross_done = False
+
+    if side == "head":
+        cur_start_ms = cross_imm_eu.timing.start_ms
+        cur_end_ms = own_imm_eu.timing.end_ms
+        left_window_min_sample = adj_span.window.input_range.start
+        right_window_max_sample = span.window.input_range.end
+    else:
+        cur_start_ms = own_imm_eu.timing.start_ms
+        cur_end_ms = cross_imm_eu.timing.end_ms
+        left_window_min_sample = span.window.input_range.start
+        right_window_max_sample = adj_span.window.input_range.end
+
+    windows: list[_EdgeContextWindow] = []
+    has_any_inward = False
+
+    for step in range(1, policy.context_tokens + 1):
+        grew = False
+        if not own_done:
+            if side == "head":
+                cand_ri = owning_imm_ri + step
+                cand_ei = owning_imm_ei + step
+                triple = _valid_span_anchor(span, cand_ri, cand_ei, effective, raw_to_eff, rate)
+                if triple is None:
+                    own_done = True
+                else:
+                    _ru, ei, eu = triple
+                    new_end_ms = eu.timing.end_ms
+                    s_end = round(new_end_ms * rate / 1000)
+                    next_ok = ei + 1 == len(effective) or eu.timing.start_ms <= effective[ei + 1].timing.start_ms
+                    if (
+                        eu.timing.start_ms >= cur_end_ms
+                        and next_ok
+                        and new_end_ms - cur_start_ms <= policy.max_window_ms
+                        and s_end <= sample_count
+                        and s_end <= right_window_max_sample
+                    ):
+                        owning_extra.append(triple)
+                        cur_end_ms = new_end_ms
+                        has_any_inward = True
+                        grew = True
+                    else:
+                        own_done = True
+            else:
+                cand_ri = owning_imm_ri - step
+                cand_ei = owning_imm_ei - step
+                triple = _valid_span_anchor(span, cand_ri, cand_ei, effective, raw_to_eff, rate)
+                if triple is None:
+                    own_done = True
+                else:
+                    _ru, ei, eu = triple
+                    new_start_ms = eu.timing.start_ms
+                    s_start = round(new_start_ms * rate / 1000)
+                    prev_ok = ei == 0 or effective[ei - 1].timing.start_ms <= new_start_ms
+                    if (
+                        eu.timing.end_ms <= cur_start_ms
+                        and prev_ok
+                        and cur_end_ms - new_start_ms <= policy.max_window_ms
+                        and 0 <= s_start
+                        and left_window_min_sample <= s_start
+                    ):
+                        owning_extra.append(triple)
+                        cur_start_ms = new_start_ms
+                        has_any_inward = True
+                        grew = True
+                    else:
+                        own_done = True
+
+        if not cross_done:
+            if side == "head":
+                cand_ri = cross_imm_ri - step
+                cand_ei = cross_imm_ei - step
+                triple = _valid_span_anchor(adj_span, cand_ri, cand_ei, effective, raw_to_eff, rate)
+                if triple is None:
+                    cross_done = True
+                else:
+                    _ru, ei, eu = triple
+                    new_start_ms = eu.timing.start_ms
+                    s_start = round(new_start_ms * rate / 1000)
+                    prev_ok = ei == 0 or effective[ei - 1].timing.start_ms <= new_start_ms
+                    if (
+                        eu.timing.end_ms <= cur_start_ms
+                        and prev_ok
+                        and cur_end_ms - new_start_ms <= policy.max_window_ms
+                        and 0 <= s_start
+                        and left_window_min_sample <= s_start
+                    ):
+                        cross_extra.append(triple)
+                        cur_start_ms = new_start_ms
+                        grew = True
+                    else:
+                        cross_done = True
+            else:
+                cand_ri = cross_imm_ri + step
+                cand_ei = cross_imm_ei + step
+                triple = _valid_span_anchor(adj_span, cand_ri, cand_ei, effective, raw_to_eff, rate)
+                if triple is None:
+                    cross_done = True
+                else:
+                    _ru, ei, eu = triple
+                    new_end_ms = eu.timing.end_ms
+                    s_end = round(new_end_ms * rate / 1000)
+                    next_ok = ei + 1 == len(effective) or eu.timing.start_ms <= effective[ei + 1].timing.start_ms
+                    if (
+                        eu.timing.start_ms >= cur_end_ms
+                        and next_ok
+                        and new_end_ms - cur_start_ms <= policy.max_window_ms
+                        and s_end <= sample_count
+                        and s_end <= right_window_max_sample
+                    ):
+                        cross_extra.append(triple)
+                        cur_end_ms = new_end_ms
+                        grew = True
+                    else:
+                        cross_done = True
+
+        if not grew:
+            break
+        if not owning_extra:
+            continue
+
+        win_ms = cur_end_ms - cur_start_ms
+        slice_start = round(cur_start_ms * rate / 1000)
+        slice_end = round(cur_end_ms * rate / 1000)
+        if not (
+            policy.min_window_ms <= win_ms <= policy.max_window_ms
+            and 0 <= slice_start < slice_end <= sample_count
+            and left_window_min_sample <= slice_start
+            and slice_end <= right_window_max_sample
+        ):
+            continue
+
+        if side == "head":
+            ordered_cross = tuple(reversed(cross_extra)) + ((cross_imm_ru, cross_imm_ei, cross_imm_eu),)
+            ordered_own_extra = tuple(owning_extra)
+            cross_raws = tuple(ru for ru, _, _ in ordered_cross)
+            cross_effs = tuple(eu for _, _, eu in ordered_cross)
+            own_extra_raws = tuple(ru for ru, _, _ in ordered_own_extra)
+            own_extra_effs = tuple(eu for _, _, eu in ordered_own_extra)
+            expected_tokens = (
+                *(ru.text for ru in cross_raws),
+                *(u.text for u in omitted),
+                own_imm_ru.text,
+                *(ru.text for ru in own_extra_raws),
+            )
+            cross_imm_pos = len(cross_raws) - 1
+            omitted_start_pos = len(cross_raws)
+            omitted_end_pos = omitted_start_pos + len(omitted)
+            owning_imm_pos = omitted_end_pos
+            immutable_anchors = tuple((idx, eu, "cross-span") for idx, eu in enumerate(cross_effs)) + tuple(
+                (owning_imm_pos + 1 + idx, eu, "owning-extra") for idx, eu in enumerate(own_extra_effs)
+            )
+        else:
+            ordered_own_extra = tuple(reversed(owning_extra))
+            ordered_cross = ((cross_imm_ru, cross_imm_ei, cross_imm_eu),) + tuple(cross_extra)
+            own_extra_raws = tuple(ru for ru, _, _ in ordered_own_extra)
+            own_extra_effs = tuple(eu for _, _, eu in ordered_own_extra)
+            cross_raws = tuple(ru for ru, _, _ in ordered_cross)
+            cross_effs = tuple(eu for _, _, eu in ordered_cross)
+            expected_tokens = (
+                *(ru.text for ru in own_extra_raws),
+                own_imm_ru.text,
+                *(u.text for u in omitted),
+                *(ru.text for ru in cross_raws),
+            )
+            owning_imm_pos = len(own_extra_raws)
+            omitted_start_pos = owning_imm_pos + 1
+            omitted_end_pos = omitted_start_pos + len(omitted)
+            cross_imm_pos = omitted_end_pos
+            immutable_anchors = tuple((idx, eu, "owning-extra") for idx, eu in enumerate(own_extra_effs)) + tuple(
+                (cross_imm_pos + idx, eu, "cross-span") for idx, eu in enumerate(cross_effs)
+            )
+
+        windows.append(
+            _EdgeContextWindow(
+                context_step=step,
+                side=side,
+                cross_ctx_raw=cross_raws,
+                cross_ctx_eff=cross_effs,
+                owning_extra_raw=own_extra_raws,
+                owning_extra_eff=own_extra_effs,
+                slice_start_sample=slice_start,
+                slice_end_sample=slice_end,
+                window_start_ms=cur_start_ms,
+                window_end_ms=cur_end_ms,
+                expected_tokens=expected_tokens,
+                retry_text=_retry_text(expected_tokens, span.language),
+                omitted_start_pos=omitted_start_pos,
+                omitted_end_pos=omitted_end_pos,
+                owning_imm_pos=owning_imm_pos,
+                cross_imm_pos=cross_imm_pos,
+                immutable_anchors=immutable_anchors,
+            )
+        )
+
+    return tuple(windows), has_any_inward
+
+
+def _screen_edge_groups(
+    artifact: AcousticArtifact,
+    policy: RecoveryPolicy,
+    speech: tuple[tuple[int, int], ...] | None,
+) -> tuple[list[_EdgeCandidateGroup], list[dict[str, Any]]]:
+    """Identify eligible span-edge zero-duration runs for opt-in owning-span anchor revision."""
+    if not policy.edge_anchor_revision:
+        return [], []
+    rate = artifact.audio.timeline.sample_rate
+    sample_count = artifact.audio.timeline.sample_count
+    effective = artifact.effective_units
+    spans = artifact.raw_spans or ()
+
+    raw_to_eff: dict[str, list[int]] = {}
+    for idx, eu in enumerate(effective):
+        for rid in eu.raw_ids:
+            raw_to_eff.setdefault(rid, []).append(idx)
+
+    eligible: list[_EdgeCandidateGroup] = []
+    rejected_records: list[dict[str, Any]] = []
+
+    for s_idx, span in enumerate(spans):
+        if span.coordinates != "model-input" or span.granularity != "word" or span.window is None:
+            continue
+        units = span.units
+        window = span.window
+        owning_lexical_match = lexical_chars(span.text) == lexical_chars("".join(u.text for u in units))
+        core_start_ms = round(window.core.start * 1000 / rate)
+        core_end_ms = round(window.core.end * 1000 / rate)
+
+        i = 0
+        while i < len(units):
+            unit = units[i]
+            if unit.id in raw_to_eff or not _is_zero_duration_raw(unit):
+                i += 1
+                continue
+            j = i
+            while j < len(units) and units[j].id not in raw_to_eff and _is_zero_duration_raw(units[j]):
+                j += 1
+            if i > 0 and j < len(units):
+                i = j
+                continue
+
+            omitted = units[i:j]
+            side: Literal["head", "tail"] = "head" if i == 0 else "tail"
+            base_record: dict[str, Any] = {
+                "span_id": span.id,
+                "edge_side": side,
+                "attempt_mode": "edge-anchor",
+                "omitted_raw_ids": [u.id for u in omitted],
+                "omitted_tokens": [u.text for u in omitted],
+                "owning_core_ms": [core_start_ms, core_end_ms],
+                "status": "rejected",
+                "stage": "screening",
+            }
+            if i == 0 and j == len(units):
+                rejected_records.append({**base_record, "reason": "no-immediate-owning-anchor"})
+                i = j
+                continue
+
+            adj_idx = s_idx - 1 if side == "head" else s_idx + 1
+            if not (0 <= adj_idx < len(spans)):
+                rejected_records.append({**base_record, "reason": "media-edge-no-adjoining-span"})
+                i = j
+                continue
+            adj_span = spans[adj_idx]
+            base_record["adjoining_span_id"] = adj_span.id
+            if (
+                adj_span.coordinates != "model-input"
+                or adj_span.granularity != "word"
+                or adj_span.window is None
+                or not adj_span.units
+            ):
+                rejected_records.append({**base_record, "reason": "ineligible-adjoining-span"})
+                i = j
+                continue
+            cores_contiguous = (
+                adj_span.window.core.end == window.core.start
+                if side == "head"
+                else window.core.end == adj_span.window.core.start
+            )
+            if not cores_contiguous:
+                rejected_records.append({**base_record, "reason": "non-contiguous-adjoining-span"})
+                i = j
+                continue
+            if not span.language or span.language not in QWEN_ALIGNMENT_LANGUAGES or adj_span.language != span.language:
+                rejected_records.append({**base_record, "reason": "unsupported-span-language"})
+                i = j
+                continue
+            adj_lexical_match = lexical_chars(adj_span.text) == lexical_chars("".join(u.text for u in adj_span.units))
+            if not owning_lexical_match or not adj_lexical_match:
+                rejected_records.append({**base_record, "reason": "source-text-mismatch"})
+                i = j
+                continue
+            if any(not lexical_chars(u.text) for u in omitted):
+                rejected_records.append({**base_record, "reason": "no-lexical-gain"})
+                i = j
+                continue
+
+            own_imm_ri = j if side == "head" else i - 1
+            cross_imm_ri = len(adj_span.units) - 1 if side == "head" else 0
+            own_triple = _valid_span_anchor(span, own_imm_ri, None, effective, raw_to_eff, rate)
+            if own_triple is None:
+                rejected_records.append({**base_record, "reason": "invalid-owning-anchor"})
+                i = j
+                continue
+            own_imm_ru, own_imm_ei, own_imm_eu = own_triple
+            base_record["owning_anchor_raw_id"] = own_imm_ru.id
+            base_record["owning_anchor_effective_id"] = own_imm_eu.id
+
+            expected_cross_ei = own_imm_ei - 1 if side == "head" else own_imm_ei + 1
+            cross_triple = _valid_span_anchor(adj_span, cross_imm_ri, expected_cross_ei, effective, raw_to_eff, rate)
+            if cross_triple is None:
+                rejected_records.append({**base_record, "reason": "no-contiguous-cross-span-anchor"})
+                i = j
+                continue
+            cross_imm_ru, cross_imm_ei, cross_imm_eu = cross_triple
+            base_record["cross_anchor_raw_id"] = cross_imm_ru.id
+            base_record["cross_anchor_effective_id"] = cross_imm_eu.id
+
+            left_idx = cross_imm_ei if side == "head" else own_imm_ei
+            right_idx = own_imm_ei if side == "head" else cross_imm_ei
+            left_eu, right_eu = effective[left_idx], effective[right_idx]
+            if (
+                left_eu.timing.end_ms > right_eu.timing.start_ms
+                or (left_idx > 0 and effective[left_idx - 1].timing.start_ms > left_eu.timing.start_ms)
+                or (
+                    right_idx + 1 < len(effective)
+                    and right_eu.timing.start_ms > effective[right_idx + 1].timing.start_ms
+                )
+            ):
+                rejected_records.append({**base_record, "reason": "preexisting-order-conflict"})
+                i = j
+                continue
+
+            own_s, own_e = own_imm_eu.timing.start_ms, own_imm_eu.timing.end_ms
+            max_shrink = min(policy.max_anchor_shift_ms, max(0, (own_e - own_s) - policy.min_token_ms))
+            if side == "head":
+                free_edge = (core_start_ms, own_s)
+                rev_env = (core_start_ms, own_s + max_shrink)
+                env_full = (core_start_ms, own_e)
+            else:
+                free_edge = (own_e, core_end_ms)
+                rev_env = (own_e - max_shrink, core_end_ms)
+                env_full = (own_s, core_end_ms)
+            base_record["free_edge_ms"] = [free_edge[0], free_edge[1]]
+            base_record["revised_envelope_ms"] = [rev_env[0], rev_env[1]]
+
+            if max_shrink <= 0 or rev_env[1] - rev_env[0] < policy.min_token_ms * len(omitted):
+                rejected_records.append({**base_record, "reason": "insufficient-edge-gap"})
+                i = j
+                continue
+
+            try:
+                omitted_pts_ms = [round(window.source_sample(round(u.start_s * rate)) * 1000 / rate) for u in omitted]
+            except ValueError:
+                rejected_records.append({**base_record, "reason": "raw-timing-outside-model-input"})
+                i = j
+                continue
+            if any(not (env_full[0] <= pt <= env_full[1]) for pt in omitted_pts_ms):
+                rejected_records.append({**base_record, "reason": "raw-point-outside-edge-envelope"})
+                i = j
+                continue
+
+            if any(
+                u.timing.end_ms > env_full[0] and u.timing.start_ms < env_full[1]
+                for idx, u in enumerate(effective)
+                if idx != own_imm_ei
+            ):
+                rejected_records.append({**base_record, "reason": "edge-overlaps-existing-effective-unit"})
+                i = j
+                continue
+
+            if speech is None:
+                rejected_records.append({**base_record, "reason": "speech-evidence-unavailable"})
+                i = j
+                continue
+            if _speech_overlap_ms(own_s, own_e, speech) <= 0:
+                rejected_records.append({**base_record, "reason": "speech-absent-in-edge-envelope"})
+                i = j
+                continue
+            if side == "head":
+                req_end = rev_env[1] - (len(omitted) - 1) * policy.min_token_ms
+                speech_feasible = req_end > rev_env[0] and _speech_overlap_ms(rev_env[0], req_end, speech) > 0
+            else:
+                req_start = rev_env[0] + (len(omitted) - 1) * policy.min_token_ms
+                speech_feasible = req_start < rev_env[1] and _speech_overlap_ms(req_start, rev_env[1], speech) > 0
+            if not speech_feasible:
+                rejected_records.append({**base_record, "reason": "speech-absent-in-edge-envelope"})
+                i = j
+                continue
+
+            context_windows, has_any_inward = _build_edge_context_windows(
+                span,
+                adj_span,
+                side,
+                omitted,
+                own_imm_ri,
+                own_imm_ei,
+                cross_imm_ri,
+                cross_imm_ei,
+                effective,
+                raw_to_eff,
+                rate,
+                sample_count,
+                policy,
+            )
+            if not has_any_inward:
+                rejected_records.append({**base_record, "reason": "no-extra-inward-owning-anchor"})
+                i = j
+                continue
+            if not context_windows:
+                rejected_records.append({**base_record, "reason": "window-out-of-bounds"})
+                i = j
+                continue
+
+            eligible.append(
+                _EdgeCandidateGroup(
+                    span=span,
+                    adjoining_span=adj_span,
+                    side=side,
+                    omitted=omitted,
+                    owning_imm_raw=own_imm_ru,
+                    owning_imm_eff_index=own_imm_ei,
+                    owning_imm_eff=own_imm_eu,
+                    cross_imm_raw=cross_imm_ru,
+                    cross_imm_eff_index=cross_imm_ei,
+                    cross_imm_eff=cross_imm_eu,
+                    insert_after_eff_index=left_idx,
+                    core_start_ms=core_start_ms,
+                    core_end_ms=core_end_ms,
+                    free_edge_ms=free_edge,
+                    revised_envelope_ms=rev_env,
+                    context_windows=context_windows,
+                )
+            )
+            i = j
+
+    return eligible, rejected_records
+
+
+def _evaluate_edge_anchor_window(
+    cand: _EdgeCandidateGroup,
+    cw: _EdgeContextWindow,
+    returned: tuple[LocalTimedUnit, ...],
+    offset_s: float,
+    policy: RecoveryPolicy,
+    speech: tuple[tuple[int, int], ...] | None,
+    effective: tuple[EffectiveUnit, ...],
+    prior_inserted: tuple[EffectiveUnit, ...],
+) -> tuple[str | None, _AnchorRevisionSpec | None]:
+    expected_tokens = cw.expected_tokens
+    if len(returned) != len(expected_tokens):
+        return "token-sequence-mismatch", None
+    if tuple(item.text for item in returned) != expected_tokens:
+        return "token-sequence-mismatch", None
+    if tuple(lexical_chars(item.text) for item in returned) != tuple(lexical_chars(t) for t in expected_tokens):
+        return "token-sequence-mismatch", None
+
+    intervals: list[tuple[int, int]] = []
+    for item in returned:
+        if (
+            item.start_s is None
+            or item.end_s is None
+            or not isfinite(item.start_s)
+            or not isfinite(item.end_s)
+            or item.start_s < 0.0
+            or item.end_s <= item.start_s
+        ):
+            return "invalid-or-out-of-window-interval", None
+        start_ms = round((offset_s + item.start_s) * 1000)
+        end_ms = round((offset_s + item.end_s) * 1000)
+        if not (cw.window_start_ms <= start_ms < end_ms <= cw.window_end_ms):
+            return "invalid-or-out-of-window-interval", None
+        intervals.append((start_ms, end_ms))
+
+    for prev, curr in zip(intervals, intervals[1:]):
+        if prev[1] > curr[0]:
+            return "non-monotonic-or-overlapping-returned-intervals", None
+
+    tol = policy.anchor_tolerance_ms
+    for pos, eff, role in cw.immutable_anchors:
+        pred = intervals[pos]
+        if abs(pred[0] - eff.timing.start_ms) > tol or abs(pred[1] - eff.timing.end_ms) > tol:
+            if role == "cross-span":
+                return "cross-anchor-drift-over-tolerance", None
+            return "context-anchor-drift-over-tolerance", None
+
+    if speech is None:
+        return "speech-evidence-unavailable", None
+
+    own_orig_s, own_orig_e = cand.owning_imm_eff.timing.start_ms, cand.owning_imm_eff.timing.end_ms
+    cross_orig_s, cross_orig_e = cand.cross_imm_eff.timing.start_ms, cand.cross_imm_eff.timing.end_ms
+    omitted_intervals = intervals[cw.omitted_start_pos : cw.omitted_end_pos]
+    for start_ms, end_ms in omitted_intervals:
+        if end_ms - start_ms < policy.min_token_ms:
+            return "recovered-token-too-short", None
+        if not (cand.core_start_ms <= start_ms < end_ms <= cand.core_end_ms):
+            return "recovered-token-outside-owning-core", None
+        if cand.side == "head" and start_ms < cross_orig_e:
+            return "recovered-token-overlaps-cross-anchor", None
+        if cand.side == "tail" and end_ms > cross_orig_s:
+            return "recovered-token-overlaps-cross-anchor", None
+        if any(
+            idx != cand.owning_imm_eff_index and eu.timing.start_ms < end_ms and start_ms < eu.timing.end_ms
+            for idx, eu in enumerate(effective)
+        ) or any(eu.timing.start_ms < end_ms and start_ms < eu.timing.end_ms for eu in prior_inserted):
+            return "recovered-token-overlaps-existing-unit", None
+        if _speech_overlap_ms(start_ms, end_ms, speech) <= 0:
+            return "recovered-token-speech-absent", None
+
+    pred_own = intervals[cw.owning_imm_pos]
+    if cand.side == "head":
+        if omitted_intervals[-1][1] <= own_orig_s:
+            return "anchor-revision-not-implicated", None
+        if not cw.owning_extra_eff:
+            return "revised-anchor-lacks-external-context", None
+        if not (own_orig_s < pred_own[0] < pred_own[1] <= own_orig_e):
+            return "anchor-revision-out-of-bounds", None
+        if abs(pred_own[1] - own_orig_e) > tol:
+            return "anchor-outer-boundary-drift-over-tolerance", None
+        role = "right"
+    else:
+        if omitted_intervals[0][0] >= own_orig_e:
+            return "anchor-revision-not-implicated", None
+        if not cw.owning_extra_eff:
+            return "revised-anchor-lacks-external-context", None
+        if not (own_orig_s <= pred_own[0] < pred_own[1] < own_orig_e):
+            return "anchor-revision-out-of-bounds", None
+        if abs(pred_own[0] - own_orig_s) > tol:
+            return "anchor-outer-boundary-drift-over-tolerance", None
+        role = "left"
+
+    if (
+        abs(pred_own[0] - own_orig_s) > policy.max_anchor_shift_ms
+        or abs(pred_own[1] - own_orig_e) > policy.max_anchor_shift_ms
+    ):
+        return "anchor-shift-over-limit", None
+    if pred_own[1] - pred_own[0] < policy.min_token_ms:
+        return "revised-anchor-too-short", None
+    if _speech_overlap_ms(pred_own[0], pred_own[1], speech) <= 0:
+        return "revised-anchor-speech-absent", None
+
+    item_own = returned[cw.owning_imm_pos]
+    assert item_own.start_s is not None and item_own.end_s is not None
+    return None, _AnchorRevisionSpec(
+        role=role,
+        eff_index=cand.owning_imm_eff_index,
+        eff_unit=cand.owning_imm_eff,
+        raw_unit=cand.owning_imm_raw,
+        new_start_ms=pred_own[0],
+        new_end_ms=pred_own[1],
+        local_start_s=item_own.start_s,
+        local_end_s=item_own.end_s,
+    )
+
+
 def _audit_returned_timestamps(returned: tuple[LocalTimedUnit, ...]) -> list[dict[str, Any]]:
     return [
         {"text": item.text, "start_s": raw_number(item.start_s), "end_s": raw_number(item.end_s)} for item in returned
@@ -1007,6 +1685,7 @@ def recover_artifact(
         speech_source = "artifact.metadata.refinement.speech_intervals_ms" if speech is not None else None
 
     eligible, rejected_records, total_zero_raw, total_groups = _screen_groups(artifact, policy, speech)
+    edge_eligible, edge_rejected = _screen_edge_groups(artifact, policy, speech)
     standard_eligible = [cand for cand in eligible if not cand.anchor_gap]
     anchor_gap_eligible = [cand for cand in eligible if cand.anchor_gap]
 
@@ -1014,9 +1693,10 @@ def recover_artifact(
     anchor_revisions: dict[int, tuple[int, int]] = {}
     revised_anchor_eff_ids: set[str] = set()
     top_level_revised_anchors: list[tuple[int, dict[str, Any]]] = []
-    audit_groups: list[dict[str, Any]] = list(rejected_records)
+    audit_groups: list[dict[str, Any]] = list(rejected_records) + list(edge_rejected)
     accepted_raw_ids: list[str] = []
     r5_referenced_eff_ids: set[str] = set()
+    r6_referenced_eff_ids: set[str] = set()
 
     attempted_raw_units = 0
     accepted_groups = 0
@@ -1032,6 +1712,11 @@ def recover_artifact(
     anchor_gap_accepted_raw_units = 0
     anchor_gap_rejected_groups = 0
     anchor_gap_conflict_rejected_groups = 0
+    edge_anchor_attempted_groups = 0
+    edge_anchor_accepted_groups = 0
+    edge_anchor_accepted_raw_units = 0
+    edge_anchor_rejected_groups = 0
+    edge_anchor_conflict_rejected_groups = 0
 
     # Phase 1: Standard Round 5 recovery path (unchanged; runs first and protects its anchors).
     for cand in standard_eligible:
@@ -1504,6 +2189,7 @@ def recover_artifact(
             top_level_revised_anchors.append((rev.eff_index, rev_audit))
 
         insertions[item_a.cand.left_eff_index] = item_a.new_units
+        r6_referenced_eff_ids.update(item_a.referenced_eff_ids)
         for raw_unit in item_a.cand.omitted:
             accepted_raw_ids.append(raw_unit.id)
         item_a.record["status"] = "accepted"
@@ -1517,6 +2203,317 @@ def recover_artifact(
         context_accepted_raw_units += len(item_a.new_units)
         anchor_gap_accepted_groups += 1
         anchor_gap_accepted_raw_units += len(item_a.new_units)
+
+    # Phase 3: Opt-in bounded owning-span edge anchor revision (only when edge_anchor_revision=True).
+    phase12_referenced_eff_ids = frozenset(r5_referenced_eff_ids | r6_referenced_eff_ids | revised_anchor_eff_ids)
+    phase2_revised_eff_ids = frozenset(revised_anchor_eff_ids)
+    phase12_inserted_units = tuple(u for group_units in insertions.values() for u in group_units)
+    pending_edge: list[_PendingEdgeAnchor] = []
+    for cand in edge_eligible:
+        attempted_raw_units += len(cand.omitted)
+        edge_anchor_attempted_groups += 1
+        context_retry_groups += 1
+        group_had_tok_retry = False
+
+        edge_retries_audit: list[dict[str, Any]] = []
+        last_edge: (
+            tuple[
+                _EdgeContextWindow,
+                str,
+                tuple[LocalTimedUnit, ...],
+                str | None,
+                dict[str, Any] | None,
+                _AnchorRevisionSpec | None,
+            ]
+            | None
+        ) = None
+        winning_edge: (
+            tuple[
+                _EdgeContextWindow,
+                str,
+                tuple[LocalTimedUnit, ...],
+                dict[str, Any] | None,
+                _AnchorRevisionSpec,
+            ]
+            | None
+        ) = None
+
+        for cw in cand.context_windows:
+            context_retry_attempts += 1
+            ctx_wave = waveform[cw.slice_start_sample : cw.slice_end_sample]
+            ctx_offset_s = cw.slice_start_sample / rate
+
+            def _verify_edge(
+                ret: tuple[LocalTimedUnit, ...],
+                _cw: _EdgeContextWindow = cw,
+                _off: float = ctx_offset_s,
+            ) -> str | None:
+                err, _ = _evaluate_edge_anchor_window(
+                    cand,
+                    _cw,
+                    ret,
+                    _off,
+                    policy,
+                    speech,
+                    artifact.effective_units,
+                    phase12_inserted_units,
+                )
+                return err
+
+            ctx_retry_text, ctx_returned, ctx_reason, ctx_tok_retry = _align_with_separator_retry(
+                ctx_wave,
+                rate,
+                cand.span.language,
+                cw.expected_tokens,
+                cw.retry_text,
+                aligner,
+                _verify_edge,
+            )
+            if ctx_tok_retry is not None:
+                group_had_tok_retry = True
+
+            rev_spec: _AnchorRevisionSpec | None = None
+            if ctx_reason is None:
+                err_check, rev_spec = _evaluate_edge_anchor_window(
+                    cand,
+                    cw,
+                    ctx_returned,
+                    ctx_offset_s,
+                    policy,
+                    speech,
+                    artifact.effective_units,
+                    phase12_inserted_units,
+                )
+                assert err_check is None and rev_spec is not None
+
+            ctx_entry = {
+                "context_step": cw.context_step,
+                "cross_context_raw_ids": [u.id for u in cw.cross_ctx_raw],
+                "cross_context_effective_ids": [u.id for u in cw.cross_ctx_eff],
+                "owning_extra_context_raw_ids": [u.id for u in cw.owning_extra_raw],
+                "owning_extra_context_effective_ids": [u.id for u in cw.owning_extra_eff],
+                "input_sample_range": [cw.slice_start_sample, cw.slice_end_sample],
+                "window_ms": [cw.window_start_ms, cw.window_end_ms],
+                "retry_text": ctx_retry_text,
+                "expected_tokens": list(cw.expected_tokens),
+                "returned_local_timestamps": _audit_returned_timestamps(ctx_returned),
+                "status": "accepted" if ctx_reason is None else "rejected",
+                "reason": ctx_reason,
+            }
+            if ctx_tok_retry is not None:
+                ctx_entry["tokenization_retry"] = ctx_tok_retry
+            edge_retries_audit.append(ctx_entry)
+            last_edge = (cw, ctx_retry_text, ctx_returned, ctx_reason, ctx_tok_retry, rev_spec)
+
+            if ctx_reason is None:
+                assert rev_spec is not None
+                winning_edge = (cw, ctx_retry_text, ctx_returned, ctx_tok_retry, rev_spec)
+                break
+
+        if group_had_tok_retry:
+            tokenization_retry_groups += 1
+
+        if winning_edge is not None:
+            cw, w_retry_text, w_returned, w_tok_retry, w_rev = winning_edge
+            w_reason: str | None = None
+        else:
+            assert last_edge is not None
+            cw, w_retry_text, w_returned, w_reason, w_tok_retry, w_rev = last_edge
+
+        own_s, own_e = cand.owning_imm_eff.timing.start_ms, cand.owning_imm_eff.timing.end_ms
+        cross_s, cross_e = cand.cross_imm_eff.timing.start_ms, cand.cross_imm_eff.timing.end_ms
+        record = {
+            "span_id": cand.span.id,
+            "adjoining_span_id": cand.adjoining_span.id,
+            "edge_side": cand.side,
+            "attempt_mode": "edge-anchor",
+            "owning_anchor_raw_id": cand.owning_imm_raw.id,
+            "owning_anchor_effective_id": cand.owning_imm_eff.id,
+            "cross_anchor_raw_id": cand.cross_imm_raw.id,
+            "cross_anchor_effective_id": cand.cross_imm_eff.id,
+            "original_anchors": {
+                "owning": {
+                    "span_id": cand.span.id,
+                    "effective_id": cand.owning_imm_eff.id,
+                    "raw_id": cand.owning_imm_raw.id,
+                    "text": cand.owning_imm_eff.timing.text,
+                    "interval_ms": [own_s, own_e],
+                },
+                "cross": {
+                    "span_id": cand.adjoining_span.id,
+                    "effective_id": cand.cross_imm_eff.id,
+                    "raw_id": cand.cross_imm_raw.id,
+                    "text": cand.cross_imm_eff.timing.text,
+                    "interval_ms": [cross_s, cross_e],
+                },
+            },
+            "owning_core_ms": [cand.core_start_ms, cand.core_end_ms],
+            "free_edge_ms": [cand.free_edge_ms[0], cand.free_edge_ms[1]],
+            "revised_envelope_ms": [cand.revised_envelope_ms[0], cand.revised_envelope_ms[1]],
+            "omitted_raw_ids": [u.id for u in cand.omitted],
+            "omitted_tokens": [u.text for u in cand.omitted],
+            "input_sample_range": [cw.slice_start_sample, cw.slice_end_sample],
+            "sample_rate": rate,
+            "window_ms": [cw.window_start_ms, cw.window_end_ms],
+            "retry_text": w_retry_text,
+            "expected_tokens": list(cw.expected_tokens),
+            "returned_local_timestamps": _audit_returned_timestamps(w_returned),
+            "stage": "alignment",
+            "context_retries": edge_retries_audit,
+        }
+        if w_tok_retry is not None:
+            record["tokenization_retry"] = w_tok_retry
+
+        if w_reason is not None or w_rev is None:
+            record["status"] = "rejected"
+            record["reason"] = w_reason
+            audit_groups.append(record)
+            rejected_after_align += 1
+            rejected_after_align_raw += len(cand.omitted)
+            edge_anchor_rejected_groups += 1
+            continue
+
+        winning_offset_s = cw.slice_start_sample / rate
+        omitted_slice = w_returned[cw.omitted_start_pos : cw.omitted_end_pos]
+        new_units = []
+        recovered_audit = []
+        for raw_unit, item in zip(cand.omitted, omitted_slice, strict=True):
+            assert item.start_s is not None and item.end_s is not None
+            start_ms = round((winning_offset_s + item.start_s) * 1000)
+            end_ms = round((winning_offset_s + item.end_s) * 1000)
+            unit_id = f"recovered:{raw_unit.id}"
+            new_units.append(
+                EffectiveUnit(unit_id, TimedUnit(raw_unit.text, start_ms, end_ms, None), (raw_unit.id,), "word")
+            )
+            recovered_audit.append(
+                {
+                    "id": unit_id,
+                    "raw_id": raw_unit.id,
+                    "text": raw_unit.text,
+                    "start_ms": start_ms,
+                    "end_ms": end_ms,
+                    "model_returned_local_interval_s": [raw_number(item.start_s), raw_number(item.end_s)],
+                }
+            )
+
+        rev_audit = {
+            "effective_id": w_rev.eff_unit.id,
+            "raw_id": w_rev.raw_unit.id,
+            "span_id": cand.span.id,
+            "role": w_rev.role,
+            "text": w_rev.eff_unit.timing.text,
+            "before_ms": [w_rev.eff_unit.timing.start_ms, w_rev.eff_unit.timing.end_ms],
+            "after_ms": [w_rev.new_start_ms, w_rev.new_end_ms],
+            "delta_ms": [
+                w_rev.new_start_ms - w_rev.eff_unit.timing.start_ms,
+                w_rev.new_end_ms - w_rev.eff_unit.timing.end_ms,
+            ],
+            "group_omitted_raw_ids": [u.id for u in cand.omitted],
+            "input_sample_range": [cw.slice_start_sample, cw.slice_end_sample],
+            "retry_text": w_retry_text,
+            "context_step": cw.context_step,
+            "model_returned_local_interval_s": [raw_number(w_rev.local_start_s), raw_number(w_rev.local_end_s)],
+        }
+        revised_ids = frozenset({w_rev.eff_unit.id})
+        referenced_ids = frozenset(
+            (
+                cand.owning_imm_eff.id,
+                *(eu.id for eu in cw.cross_ctx_eff),
+                *(eu.id for eu in cw.owning_extra_eff),
+            )
+        )
+        pending_edge.append(
+            _PendingEdgeAnchor(
+                cand=cand,
+                cw=cw,
+                retry_text=w_retry_text,
+                revision=w_rev,
+                revised_eff_ids=revised_ids,
+                referenced_eff_ids=referenced_ids,
+                new_units=new_units,
+                recovered_audit=recovered_audit,
+                revised_anchor_audit=rev_audit,
+                record=record,
+            )
+        )
+
+    # Deterministic, order-independent conflict resolution for Phase 3 edge candidates:
+    # 1. Protect all Phase 1 (R5) and Phase 2 (R6) references, revised anchors, and insertion slots.
+    surviving_edge: list[_PendingEdgeAnchor] = []
+    for item in pending_edge:
+        prior_conflicts = sorted(
+            (item.revised_eff_ids & phase12_referenced_eff_ids) | (item.referenced_eff_ids & phase2_revised_eff_ids)
+        )
+        slot_conflict = item.cand.insert_after_eff_index in insertions
+        if prior_conflicts or slot_conflict:
+            item.record["status"] = "rejected"
+            item.record["reason"] = "anchor-conflict-with-prior-recovery"
+            item.record["conflict_anchor_effective_ids"] = prior_conflicts
+            item.record["proposed_revised_anchors"] = [item.revised_anchor_audit]
+            item.record["context_retries"][-1]["status"] = "rejected"
+            item.record["context_retries"][-1]["reason"] = "anchor-conflict-with-prior-recovery"
+            audit_groups.append(item.record)
+            rejected_after_align += 1
+            rejected_after_align_raw += len(item.cand.omitted)
+            edge_anchor_rejected_groups += 1
+            edge_anchor_conflict_rejected_groups += 1
+        else:
+            surviving_edge.append(item)
+
+    # 2. Symmetric abstention when two Phase 3 edge candidates touch an anchor either revises or overlap.
+    for idx_a, item_a in enumerate(surviving_edge):
+        conflict_anchors_e: set[str] = set()
+        conflict_groups_e: list[list[str]] = []
+        overlap_conflict = False
+        for idx_b, item_b in enumerate(surviving_edge):
+            if idx_a == idx_b:
+                continue
+            shared = (item_a.revised_eff_ids & item_b.referenced_eff_ids) | (
+                item_b.revised_eff_ids & item_a.referenced_eff_ids
+            )
+            intervals_overlap = any(
+                ua.timing.start_ms < ub.timing.end_ms and ub.timing.start_ms < ua.timing.end_ms
+                for ua in item_a.new_units
+                for ub in item_b.new_units
+            )
+            if shared or item_a.cand.insert_after_eff_index == item_b.cand.insert_after_eff_index or intervals_overlap:
+                conflict_anchors_e.update(shared)
+                conflict_groups_e.append([u.id for u in item_b.cand.omitted])
+                if intervals_overlap or item_a.cand.insert_after_eff_index == item_b.cand.insert_after_eff_index:
+                    overlap_conflict = True
+        if conflict_anchors_e or overlap_conflict:
+            item_a.record["status"] = "rejected"
+            item_a.record["reason"] = "conflicting-edge-anchor-revision"
+            item_a.record["conflict_anchor_effective_ids"] = sorted(conflict_anchors_e)
+            item_a.record["conflict_with_omitted_raw_ids"] = conflict_groups_e
+            item_a.record["proposed_revised_anchors"] = [item_a.revised_anchor_audit]
+            item_a.record["context_retries"][-1]["status"] = "rejected"
+            item_a.record["context_retries"][-1]["reason"] = "conflicting-edge-anchor-revision"
+            audit_groups.append(item_a.record)
+            rejected_after_align += 1
+            rejected_after_align_raw += len(item_a.cand.omitted)
+            edge_anchor_rejected_groups += 1
+            edge_anchor_conflict_rejected_groups += 1
+            continue
+
+        rev = item_a.revision
+        anchor_revisions[rev.eff_index] = (rev.new_start_ms, rev.new_end_ms)
+        revised_anchor_eff_ids.add(rev.eff_unit.id)
+        top_level_revised_anchors.append((rev.eff_index, item_a.revised_anchor_audit))
+        insertions[item_a.cand.insert_after_eff_index] = item_a.new_units
+        for raw_unit in item_a.cand.omitted:
+            accepted_raw_ids.append(raw_unit.id)
+        item_a.record["status"] = "accepted"
+        item_a.record["reason"] = None
+        item_a.record["accepted_attempt"] = "edge-anchor-context"
+        item_a.record["recovered_units"] = item_a.recovered_audit
+        item_a.record["revised_anchors"] = [item_a.revised_anchor_audit]
+        audit_groups.append(item_a.record)
+        accepted_groups += 1
+        context_accepted_groups += 1
+        context_accepted_raw_units += len(item_a.new_units)
+        edge_anchor_accepted_groups += 1
+        edge_anchor_accepted_raw_units += len(item_a.new_units)
 
     new_effective: list[EffectiveUnit] = []
     ordered_accepted_raw_ids: list[str] = []
@@ -1542,8 +2539,8 @@ def recover_artifact(
         "summary": {
             "total_zero_duration_unlinked_raw_units": total_zero_raw,
             "total_zero_duration_groups": total_groups,
-            "screened_out_groups": len(rejected_records),
-            "attempted_groups": len(eligible),
+            "screened_out_groups": len(rejected_records) + len(edge_rejected),
+            "attempted_groups": len(eligible) + len(edge_eligible),
             "accepted_groups": accepted_groups,
             "rejected_groups": rejected_after_align,
             "attempted_raw_units": attempted_raw_units,
@@ -1559,6 +2556,11 @@ def recover_artifact(
             "anchor_gap_accepted_raw_units": anchor_gap_accepted_raw_units,
             "anchor_gap_rejected_groups": anchor_gap_rejected_groups,
             "anchor_gap_conflict_rejected_groups": anchor_gap_conflict_rejected_groups,
+            "edge_anchor_attempted_groups": edge_anchor_attempted_groups,
+            "edge_anchor_accepted_groups": edge_anchor_accepted_groups,
+            "edge_anchor_accepted_raw_units": edge_anchor_accepted_raw_units,
+            "edge_anchor_rejected_groups": edge_anchor_rejected_groups,
+            "edge_anchor_conflict_rejected_groups": edge_anchor_conflict_rejected_groups,
             "revised_anchor_count": len(top_level_revised_anchors),
             "rejection_reasons": dict(rejection_reasons),
         },
@@ -1570,6 +2572,7 @@ def recover_artifact(
         tuple(new_effective),
         recovery_metadata,
         revised_anchor_ids=frozenset(revised_anchor_eff_ids),
+        allow_cross_span_edge=edge_anchor_accepted_groups > 0,
     )
 
 
@@ -1823,7 +2826,8 @@ def recover_from_audio(
         waveform = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2").astype(np.float32) / 32768
     speech = _extract_speech_intervals(artifact)
     eligible, _, _, _ = _screen_groups(artifact, policy, speech)
-    if not eligible:
+    edge_eligible, _ = _screen_edge_groups(artifact, policy, speech)
+    if not eligible and not edge_eligible:
         return recover_artifact(
             artifact,
             waveform,

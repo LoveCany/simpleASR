@@ -210,7 +210,13 @@ valid speech evidence overlapping each recovered token and revised anchor
 standard recovery or neighboring anchor revisions. Raw timing evidence,
 recognized text, links, and unrelated effective units remain unchanged, and all
 revised anchor intervals and raw model returns are recorded in recovery
-metadata. Raw `invalid-interval` issues remain recorded; only verified
+metadata. With both `--context-tokens` and `--max-anchor-shift-ms` enabled,
+pass `--edge-anchor-revision` to additionally recover omitted span-edge words
+using contiguous neighboring-span context and a bounded owning-span anchor
+revision. Recovered words must stay within their original source core, agree
+with immutable neighboring and inward context anchors, and overlap verified
+speech. Prior recovery results are protected. No timestamp grid snapping is
+used. Raw `invalid-interval` issues remain recorded; only verified
 links reduce `unprojected-timing`. Use new output paths; existing outputs and
 repeated recovery are rejected. Recovered intervals remain model-derived
 candidates for review.

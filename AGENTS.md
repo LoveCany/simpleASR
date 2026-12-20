@@ -93,7 +93,10 @@ Engineering correctness and credible evidence remain required.
   current results and stop with required corrections; no automatic repair,
   retry or second delegation.
 - Keep unvalidated candidates opt-in. Record evidence, limitations and next
-  priorities in the local roadmap. On successful acceptance, Codex summarizes,
+  priorities in the local roadmap. AGY proposes prioritized follow-up tests
+  grounded in its experimental findings, including stopping conditions and
+  uncertainty. Codex cross-checks these against saved evidence before adopting
+  priorities; do not start the next improvement implicitly. On successful acceptance, Codex summarizes,
   commits and pushes the reviewed change. Exclude private samples, local reports,
   session handoffs and credentials. Record usage only when directly available.
 

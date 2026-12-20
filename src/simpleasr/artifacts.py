@@ -266,6 +266,7 @@ class AcousticArtifact:
         recovery: dict[str, Any],
         *,
         revised_anchor_ids: frozenset[str] = frozenset(),
+        allow_cross_span_edge: bool = False,
     ) -> AcousticArtifact:
         """Non-destructive additive recovery for omitted zero-duration model-input word units.
 
@@ -273,6 +274,9 @@ class AcousticArtifact:
         ``revised_anchor_ids`` is explicitly supplied may those directly adjacent original
         word anchors shrink to a strict sub-interval of their original effective timing,
         preserving IDs, text, confidence, granularity, and raw evidence links unchanged.
+        When ``allow_cross_span_edge`` is enabled, a span-edge recovered run may be bracketed
+        on its outer side by an immutable contiguous cross-core anchor while keeping strict
+        owning-core timing bounds and permitting revision only of its owning-span anchor.
         """
         metadata = json.loads(self._metadata_json)
         if metadata.get("recovery") is not None:
@@ -313,9 +317,11 @@ class AcousticArtifact:
                     raise ValueError("revised anchor timing must stay a positive sub-interval of its original timing")
         raw_lookup = {raw.id: (span, raw) for span in self.raw_spans for raw in span.units}
         raw_positions = {raw.id: (span.id, i) for span in self.raw_spans for i, raw in enumerate(span.units)}
+        span_indices = {span.id: idx for idx, span in enumerate(self.raw_spans)}
         old_linked = {raw_id for u in self.effective_units for raw_id in u.raw_ids}
         seen_new_raw: set[str] = set()
         adjacent_to_recovered: set[str] = set()
+        cross_span_edge_runs: set[str] = set()
         rate = self.audio.timeline.sample_rate
         duration_ms = round(float(self.audio.timeline.duration_s) * 1000)
         for index, unit in enumerate(units):
@@ -352,18 +358,63 @@ class AcousticArtifact:
             if index == 0 or index + 1 >= len(units):
                 raise ValueError("recovered effective unit must be bracketed by existing units")
             previous, following = units[index - 1], units[index + 1]
-            if previous.id in old_ids:
-                adjacent_to_recovered.add(previous.id)
-            if following.id in old_ids:
-                adjacent_to_recovered.add(following.id)
             span_id, raw_index = raw_positions[raw_id]
+            span_idx = span_indices[span_id]
+            prev_ok_same = len(previous.raw_ids) == 1 and raw_positions.get(previous.raw_ids[0]) == (
+                span_id,
+                raw_index - 1,
+            )
+            next_ok_same = len(following.raw_ids) == 1 and raw_positions.get(following.raw_ids[0]) == (
+                span_id,
+                raw_index + 1,
+            )
+            prev_ok_cross = False
+            next_ok_cross = False
+            if allow_cross_span_edge:
+                if (
+                    not prev_ok_same
+                    and raw_index == 0
+                    and span_idx > 0
+                    and previous.id in old_ids
+                    and previous.id not in revised_anchor_ids
+                    and len(previous.raw_ids) == 1
+                ):
+                    prev_span = self.raw_spans[span_idx - 1]
+                    if (
+                        prev_span.coordinates == "model-input"
+                        and prev_span.granularity == "word"
+                        and prev_span.window is not None
+                        and prev_span.window.core.end == span.window.core.start
+                        and raw_positions.get(previous.raw_ids[0]) == (prev_span.id, len(prev_span.units) - 1)
+                    ):
+                        prev_ok_cross = True
+                if (
+                    not next_ok_same
+                    and raw_index == len(span.units) - 1
+                    and span_idx + 1 < len(self.raw_spans)
+                    and following.id in old_ids
+                    and following.id not in revised_anchor_ids
+                    and len(following.raw_ids) == 1
+                ):
+                    next_span = self.raw_spans[span_idx + 1]
+                    if (
+                        next_span.coordinates == "model-input"
+                        and next_span.granularity == "word"
+                        and next_span.window is not None
+                        and span.window.core.end == next_span.window.core.start
+                        and raw_positions.get(following.raw_ids[0]) == (next_span.id, 0)
+                    ):
+                        next_ok_cross = True
             if (
-                len(previous.raw_ids) != 1
-                or len(following.raw_ids) != 1
-                or raw_positions.get(previous.raw_ids[0]) != (span_id, raw_index - 1)
-                or raw_positions.get(following.raw_ids[0]) != (span_id, raw_index + 1)
+                not (prev_ok_same or prev_ok_cross)
+                or not (next_ok_same or next_ok_cross)
+                or (prev_ok_cross and next_ok_cross)
             ):
                 raise ValueError("recovered effective units must preserve contiguous same-span raw order")
+            if previous.id in old_ids and prev_ok_same:
+                adjacent_to_recovered.add(previous.id)
+            if following.id in old_ids and next_ok_same:
+                adjacent_to_recovered.add(following.id)
             if units[index - 1].timing.end_ms > unit.timing.start_ms:
                 raise ValueError("recovered effective unit overlaps or precedes previous unit")
             if unit.timing.end_ms > units[index + 1].timing.start_ms:
@@ -379,7 +430,51 @@ class AcousticArtifact:
             end_ms = round(span.window.input_range.end * 1000 / rate)
             if not start_ms <= unit.timing.start_ms < unit.timing.end_ms <= end_ms:
                 raise ValueError("recovered effective unit lies outside its source span")
+            if prev_ok_cross or next_ok_cross:
+                cross_span_edge_runs.add(raw_id)
+                core_start_ms = round(span.window.core.start * 1000 / rate)
+                core_end_ms = round(span.window.core.end * 1000 / rate)
+                if not core_start_ms <= unit.timing.start_ms < unit.timing.end_ms <= core_end_ms:
+                    raise ValueError("recovered edge effective unit lies outside its owning span core")
             seen_new_raw.add(raw_id)
+        if allow_cross_span_edge and cross_span_edge_runs:
+            # Enforce strict owning-core bounds on every token belonging to a multi-token cross-span edge run.
+            for idx, unit in enumerate(units):
+                if unit.id in old_ids:
+                    continue
+                if unit.raw_ids[0] not in cross_span_edge_runs:
+                    left_edge = (
+                        idx > 0
+                        and units[idx - 1].id not in old_ids
+                        and units[idx - 1].raw_ids[0] in cross_span_edge_runs
+                    )
+                    if not left_edge:
+                        continue
+                    cross_span_edge_runs.add(unit.raw_ids[0])
+                span, _ = raw_lookup[unit.raw_ids[0]]
+                assert span.window is not None
+                core_start_ms = round(span.window.core.start * 1000 / rate)
+                core_end_ms = round(span.window.core.end * 1000 / rate)
+                if not core_start_ms <= unit.timing.start_ms < unit.timing.end_ms <= core_end_ms:
+                    raise ValueError("recovered edge effective unit lies outside its owning span core")
+            for idx in range(len(units) - 1, -1, -1):
+                unit = units[idx]
+                if unit.id in old_ids or unit.raw_ids[0] in cross_span_edge_runs:
+                    continue
+                right_edge = (
+                    idx + 1 < len(units)
+                    and units[idx + 1].id not in old_ids
+                    and units[idx + 1].raw_ids[0] in cross_span_edge_runs
+                )
+                if not right_edge:
+                    continue
+                cross_span_edge_runs.add(unit.raw_ids[0])
+                span, _ = raw_lookup[unit.raw_ids[0]]
+                assert span.window is not None
+                core_start_ms = round(span.window.core.start * 1000 / rate)
+                core_end_ms = round(span.window.core.end * 1000 / rate)
+                if not core_start_ms <= unit.timing.start_ms < unit.timing.end_ms <= core_end_ms:
+                    raise ValueError("recovered edge effective unit lies outside its owning span core")
         if revised_anchor_ids and not (revised_anchor_ids <= adjacent_to_recovered):
             raise ValueError("revised anchors must be directly adjacent to newly recovered units")
         metadata["recovery"] = recovery
