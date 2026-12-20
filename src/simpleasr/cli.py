@@ -77,6 +77,19 @@ def build_parser() -> argparse.ArgumentParser:
     refine.add_argument("--review-json", type=Path)
     refine.add_argument("-o", "--output", type=Path, required=True)
     refine.add_argument("-c", "--config", type=Path)
+    recover = commands.add_parser(
+        "recover-artifact",
+        help="opt-in targeted ForcedAligner recovery for zero-duration omitted raw units",
+    )
+    recover.add_argument("input", type=Path, help="existing acoustic JSON")
+    recover.add_argument("--media", type=Path, required=True, help="original source media")
+    recover.add_argument("--acoustic-json", type=Path, required=True)
+    recover.add_argument("--review-json", type=Path)
+    recover.add_argument("-o", "--output", type=Path, required=True)
+    recover.add_argument("-c", "--config", type=Path)
+    recover.add_argument("--device", help="override device (must match artifact manifest)")
+    recover.add_argument("--precision", help="override precision (must match artifact manifest)")
+    recover.add_argument("--anchor-tolerance-ms", type=int, help="bounded anchor agreement tolerance in ms")
     download = commands.add_parser("download-models", help="download complete Hugging Face snapshots")
     download.add_argument("--engine", choices=(*REPOSITORIES.keys(), "all"), required=True)
     download.add_argument("--dir", type=Path, default=Path("models"))
@@ -125,6 +138,30 @@ def run(args: argparse.Namespace) -> int:
             raise ValueError("refinement outputs must not overwrite configuration")
         count = replay_refinement(args.input, args.media, args.output, args.acoustic_json, config, args.review_json)
         print(f"Created {args.output} ({count} cues; replayed refinement)")
+        return 0
+    if args.command == "recover-artifact":
+        from .pipeline import replay_recovery
+
+        if args.device:
+            config.inference.device = args.device
+        if args.precision:
+            config.inference.precision = args.precision
+        config_path = (args.config or Path("config.json")).resolve()
+        count, summary = replay_recovery(
+            args.input,
+            args.media,
+            args.output,
+            args.acoustic_json,
+            config,
+            base,
+            args.review_json,
+            config_path=config_path,
+            anchor_tolerance_ms=args.anchor_tolerance_ms,
+        )
+        print(
+            f"Created {args.output} ({count} cues; recovered {summary['accepted_raw_units']} units "
+            f"in {summary['accepted_groups']}/{summary['attempted_groups']} attempted groups)"
+        )
         return 0
     if args.command == "render-review":
         cues, title = load_review(args.input.resolve())

@@ -173,6 +173,30 @@ and VAD-supported pauses, without requiring a subtitle break at every ASR chunk.
 Zero-duration or missing words still require selective recognition/alignment
 recovery; the refinement is opt-in until manually validated.
 
+### Experimental zero-duration alignment recovery
+
+To attempt targeted local `Qwen3-ForcedAligner-0.6B` recovery on zero-duration
+omitted raw timing units without rerunning ASR:
+
+```powershell
+uv run --no-sync simpleasr recover-artifact output-refined.acoustic.json `
+  --media input.mkv `
+  --acoustic-json output-recovered.acoustic.json `
+  --review-json output-recovered.review.json `
+  -o output-recovered.ass
+```
+
+This opt-in pass only loads the local ForcedAligner matching the artifact
+manifest (backend version, device, precision, language, and model path), preserves existing raw
+spans, recognized text, manifest, refinement metadata, and original effective
+units unchanged, and inserts recovered effective units only when a contiguous
+omitted group is bracketed by adjacent same-span anchors with sufficient free
+gap, exact one-to-one token agreement, bounded anchor agreement, and monotonic
+in-gap intervals. Raw `invalid-interval` issues remain recorded; only verified
+links reduce `unprojected-timing`. Use new output paths; existing outputs and
+repeated recovery are rejected. Recovered intervals remain model-derived
+candidates for review.
+
 To compare plans without loading ASR weights or compare exported acoustic artifacts:
 
 ```powershell

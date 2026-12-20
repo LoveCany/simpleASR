@@ -1,0 +1,751 @@
+"""Opt-in targeted ForcedAligner recovery for zero-duration omitted raw timing units."""
+
+from __future__ import annotations
+
+import logging
+import re
+import wave
+from collections import Counter
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from importlib.metadata import PackageNotFoundError, version
+from math import isfinite
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Iterator
+
+from .adapters.base import require_local_model
+from .artifacts import AcousticArtifact, AudioReference, EffectiveUnit
+from .config import AppConfig, resolve_path
+from .cuda import select_device
+from .engines import (
+    ENGINE_REGISTRY,
+    MODEL_SPECS,
+    QWEN_ALIGNMENT_LANGUAGES,
+    QWEN_ALIGNMENT_LIMIT_S,
+    QWEN_LANGUAGE_ALIASES,
+)
+from .evidence import RawSpan, RawTiming, raw_number
+from .media import AudioSource
+from .refinement import lexical_chars
+from .staged import LocalTimedUnit
+from .types import TimedUnit
+
+if TYPE_CHECKING:
+    from numpy import ndarray
+
+ALGORITHM = "qwen3-forced-aligner-zero-duration-recovery-v1"
+AlignerFn = Callable[["ndarray", int, str, str], tuple[LocalTimedUnit, ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryPolicy:
+    min_token_ms: int = 80
+    min_window_ms: int = 500
+    max_window_ms: int = 10000
+    anchor_tolerance_ms: int = 240
+    require_speech_when_available: bool = True
+
+    def __post_init__(self) -> None:
+        for name in ("min_token_ms", "min_window_ms", "max_window_ms", "anchor_tolerance_ms"):
+            value = getattr(self, name)
+            if type(value) is not int:
+                raise ValueError(f"recovery policy {name} must be an integer")
+        if self.min_token_ms < 1:
+            raise ValueError("recovery policy min_token_ms must be at least 1")
+        if self.min_window_ms < 1 or self.max_window_ms < self.min_window_ms:
+            raise ValueError("recovery policy window bounds are invalid")
+        if self.max_window_ms > int(QWEN_ALIGNMENT_LIMIT_S * 1000):
+            raise ValueError("recovery policy max_window_ms exceeds ForcedAligner limit")
+        if self.anchor_tolerance_ms < 0:
+            raise ValueError("recovery policy anchor_tolerance_ms must be non-negative")
+        if type(self.require_speech_when_available) is not bool:
+            raise ValueError("recovery policy require_speech_when_available must be true or false")
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryRuntime:
+    model_name: str
+    expected_repository: str
+    model_path: Path
+    device: str
+    requested_device: str
+    precision: str
+    requested_precision: str
+    language: str
+    backend_package: str
+    backend_version: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model_name": self.model_name,
+            "expected_repository": self.expected_repository,
+            "local_path": str(self.model_path),
+            "device": self.device,
+            "requested_device": self.requested_device,
+            "precision": self.precision,
+            "requested_precision": self.requested_precision,
+            "language": self.language,
+            "backend_package": self.backend_package,
+            "backend_version": self.backend_version,
+            "local_files_only": True,
+        }
+
+
+def _require_local_aligner_dir(path: Path) -> None:
+    spec = MODEL_SPECS["qwen3-aligner"]
+    require_local_model(path, spec.label)
+    if not (path / "config.json").is_file():
+        raise FileNotFoundError(f"local {spec.label} model directory is incomplete (missing config.json): {path}")
+
+
+def resolve_recovery_runtime(artifact: AcousticArtifact, config: AppConfig, config_base: Path) -> RecoveryRuntime:
+    """Validate local-only Qwen aligner settings and require exact agreement with artifact manifest."""
+    if artifact.raw_spans is None:
+        raise ValueError("recovery requires raw timing evidence")
+    if artifact.to_transcript().metadata.get("recovery") is not None:
+        raise ValueError("already recovered; replay from an unrecovered acoustic artifact")
+    manifest = artifact.to_dict()["manifest"]
+    if manifest.get("engine") != "qwen3-asr" or not artifact.engine.startswith("qwen3-asr"):
+        raise ValueError("targeted ForcedAligner recovery supports only Qwen3-ASR artifacts")
+    backend_package = manifest.get("backend_package")
+    if backend_package is not None and backend_package != "qwen-asr":
+        raise ValueError(f"unsupported recovery backend package in manifest: {backend_package!r}")
+
+    models = manifest.get("models")
+    manifest_aligner = None
+    if isinstance(models, list):
+        for entry in models:
+            if isinstance(entry, dict) and entry.get("name") == "qwen3-aligner":
+                manifest_aligner = entry
+                break
+    if (
+        manifest_aligner is None
+        or not isinstance(manifest_aligner.get("local_path"), str)
+        or not manifest_aligner["local_path"]
+    ):
+        raise ValueError("artifact manifest does not record a local qwen3-aligner model")
+    expected_repo = MODEL_SPECS["qwen3-aligner"].repository
+    if manifest_aligner.get("expected_repository") not in (None, expected_repo):
+        raise ValueError("artifact manifest aligner repository does not match Qwen3-ForcedAligner-0.6B")
+
+    raw_model_path = config.models.qwen3_aligner
+    if not isinstance(raw_model_path, str) or not raw_model_path.strip():
+        raise ValueError("models.qwen3_aligner must be a non-empty local path")
+    aligner_path = resolve_path(raw_model_path, config_base)
+    _require_local_aligner_dir(aligner_path)
+    manifest_path = Path(manifest_aligner["local_path"]).expanduser().resolve()
+    if aligner_path.resolve() != manifest_path:
+        raise ValueError(f"recovery aligner model path {aligner_path} does not match artifact manifest {manifest_path}")
+
+    capability = ENGINE_REGISTRY["qwen3-asr"]
+    requested_device = config.inference.device
+    if not isinstance(requested_device, str) or not re.fullmatch(r"auto|cpu|cuda(?::[0-9]+)?", requested_device):
+        raise ValueError("inference.device must be auto, cpu, cuda, or cuda:N")
+    device = select_device(requested_device)
+    if manifest.get("device") != device:
+        raise ValueError(f"recovery device {device!r} does not match artifact manifest {manifest.get('device')!r}")
+
+    requested_precision = config.inference.precision
+    if not isinstance(requested_precision, str) or requested_precision not in capability.precisions:
+        raise ValueError("inference.precision is unsupported for Qwen3 ForcedAligner")
+    precision = (
+        capability.cpu_default_precision
+        if device == "cpu"
+        else (capability.cuda_default_precision if requested_precision == "auto" else requested_precision)
+    )
+    if manifest.get("precision") != precision:
+        raise ValueError(
+            f"recovery precision {precision!r} does not match artifact manifest {manifest.get('precision')!r}"
+        )
+
+    raw_language = config.inference.language
+    if not isinstance(raw_language, str) or not raw_language.strip():
+        raise ValueError("inference.language must be explicit for Qwen ForcedAligner recovery")
+    language = QWEN_LANGUAGE_ALIASES.get(raw_language, raw_language.strip().capitalize())
+    if language not in QWEN_ALIGNMENT_LANGUAGES:
+        raise ValueError(f"inference.language {raw_language!r} is unsupported by Qwen ForcedAligner")
+    if manifest.get("language") != language or artifact.language != language:
+        raise ValueError(
+            f"recovery language {language!r} does not match artifact manifest/language "
+            f"({manifest.get('language')!r} / {artifact.language!r})"
+        )
+
+    try:
+        installed_version = version("qwen-asr")
+    except PackageNotFoundError:
+        installed_version = None
+    if manifest.get("backend_version") != installed_version or installed_version is None:
+        raise ValueError("recovery requires the qwen-asr version recorded in the artifact manifest")
+
+    return RecoveryRuntime(
+        model_name="qwen3-aligner",
+        expected_repository=expected_repo,
+        model_path=aligner_path,
+        device=device,
+        requested_device=requested_device,
+        precision=precision,
+        requested_precision=requested_precision,
+        language=language,
+        backend_package="qwen-asr",
+        backend_version=installed_version,
+    )
+
+
+@contextmanager
+def open_qwen_aligner(runtime: RecoveryRuntime) -> Iterator[AlignerFn]:
+    """Load only local Qwen3-ForcedAligner-0.6B and always release GPU resources on exit/failure."""
+    _require_local_aligner_dir(runtime.model_path)
+    try:
+        import torch
+        from qwen_asr import Qwen3ForcedAligner
+    except ImportError as exc:
+        raise RuntimeError("qwen-asr and torch are required for ForcedAligner recovery") from exc
+
+    dtype = getattr(torch, runtime.precision)
+    device_map = runtime.device if runtime.device.startswith("cuda") else "cpu"
+    aligner = None
+    try:
+        aligner = Qwen3ForcedAligner.from_pretrained(
+            str(runtime.model_path),
+            dtype=dtype,
+            device_map=device_map,
+            local_files_only=True,
+        )
+
+        def _align(waveform: ndarray, sample_rate: int, text: str, language: str) -> tuple[LocalTimedUnit, ...]:
+            try:
+                result = aligner.align(audio=(waveform, sample_rate), text=text, language=language)[0]
+            except torch.cuda.OutOfMemoryError as exc:
+                if runtime.device.startswith("cuda"):
+                    torch.cuda.empty_cache()
+                raise RuntimeError("CUDA ran out of memory during targeted Qwen ForcedAligner recovery") from exc
+            items = getattr(result, "items", result) if result else ()
+            return tuple(
+                LocalTimedUnit(
+                    str(item.text),
+                    None if item.start_time is None else float(item.start_time),
+                    None if item.end_time is None else float(item.end_time),
+                )
+                for item in items
+            )
+
+        yield _align
+    finally:
+        if runtime.device.startswith("cuda"):
+            if aligner is not None and hasattr(aligner, "model"):
+                try:
+                    aligner.model.to("cpu")
+                except Exception:
+                    logging.getLogger(__name__).exception("Could not offload Qwen ForcedAligner after recovery")
+            aligner = None
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                logging.getLogger(__name__).exception("Could not clear CUDA cache after recovery")
+
+
+def _extract_speech_intervals(artifact: AcousticArtifact) -> tuple[tuple[int, int], ...] | None:
+    refinement = artifact.to_transcript().metadata.get("refinement")
+    if not isinstance(refinement, dict) or refinement.get("abstained"):
+        return None
+    raw = refinement.get("speech_intervals_ms")
+    if not isinstance(raw, list):
+        return None
+    intervals: list[tuple[int, int]] = []
+    for item in raw:
+        if (
+            isinstance(item, (list, tuple))
+            and len(item) == 2
+            and type(item[0]) is int
+            and type(item[1]) is int
+            and 0 <= item[0] < item[1]
+        ):
+            intervals.append((item[0], item[1]))
+        else:
+            return None
+    return tuple(intervals)
+
+
+def _speech_overlap_ms(start_ms: int, end_ms: int, speech: tuple[tuple[int, int], ...]) -> int:
+    total = 0
+    for s, e in speech:
+        if e <= start_ms:
+            continue
+        if s >= end_ms:
+            continue
+        total += min(end_ms, e) - max(start_ms, s)
+    return total
+
+
+def _is_zero_duration_raw(unit: RawTiming) -> bool:
+    return (
+        type(unit.start_s) in (int, float)
+        and type(unit.end_s) in (int, float)
+        and isfinite(unit.start_s)
+        and isfinite(unit.end_s)
+        and unit.start_s >= 0
+        and unit.start_s == unit.end_s
+    )
+
+
+def _is_valid_positive_raw(unit: RawTiming) -> bool:
+    return (
+        type(unit.start_s) in (int, float)
+        and type(unit.end_s) in (int, float)
+        and isfinite(unit.start_s)
+        and isfinite(unit.end_s)
+        and unit.start_s >= 0
+        and unit.end_s > unit.start_s
+    )
+
+
+def _retry_text(tokens: tuple[str, ...], language: str) -> str:
+    if language.lower() in ("japanese", "chinese", "cantonese"):
+        parts: list[str] = []
+        for token in tokens:
+            if (
+                parts
+                and parts[-1]
+                and token
+                and parts[-1][-1].isascii()
+                and parts[-1][-1].isalnum()
+                and token[0].isascii()
+                and token[0].isalnum()
+            ):
+                parts.append(" ")
+            parts.append(token)
+        return "".join(parts)
+    return " ".join(tokens)
+
+
+@dataclass(frozen=True, slots=True)
+class _CandidateGroup:
+    span: RawSpan
+    left_raw: RawTiming
+    right_raw: RawTiming
+    omitted: tuple[RawTiming, ...]
+    left_eff_index: int
+    right_eff_index: int
+    left_eff: EffectiveUnit
+    right_eff: EffectiveUnit
+    slice_start_sample: int
+    slice_end_sample: int
+    expected_tokens: tuple[str, ...]
+    retry_text: str
+
+
+def _screen_groups(
+    artifact: AcousticArtifact,
+    policy: RecoveryPolicy,
+    speech: tuple[tuple[int, int], ...] | None,
+) -> tuple[list[_CandidateGroup], list[dict[str, Any]], int, int]:
+    """Identify eligible contiguous zero-duration runs bracketed by same-span valid anchors."""
+    rate = artifact.audio.timeline.sample_rate
+    sample_count = artifact.audio.timeline.sample_count
+    effective = artifact.effective_units
+
+    raw_to_eff: dict[str, list[int]] = {}
+    for idx, eu in enumerate(effective):
+        for rid in eu.raw_ids:
+            raw_to_eff.setdefault(rid, []).append(idx)
+
+    eligible: list[_CandidateGroup] = []
+    rejected_records: list[dict[str, Any]] = []
+    total_zero_raw = 0
+    total_groups = 0
+
+    for span in artifact.raw_spans or ():
+        units = span.units
+        lexical_match = lexical_chars(span.text) == lexical_chars("".join(u.text for u in units))
+        i = 0
+        while i < len(units):
+            unit = units[i]
+            if unit.id in raw_to_eff or not _is_zero_duration_raw(unit):
+                i += 1
+                continue
+            j = i
+            while j < len(units) and units[j].id not in raw_to_eff and _is_zero_duration_raw(units[j]):
+                j += 1
+            omitted = units[i:j]
+            total_zero_raw += len(omitted)
+            total_groups += 1
+            base_record: dict[str, Any] = {
+                "span_id": span.id,
+                "omitted_raw_ids": [u.id for u in omitted],
+                "omitted_tokens": [u.text for u in omitted],
+                "status": "rejected",
+                "stage": "screening",
+            }
+            if span.coordinates != "model-input" or span.granularity != "word" or span.window is None:
+                rejected_records.append({**base_record, "reason": "ineligible-span"})
+                i = j
+                continue
+            window = span.window
+            if i == 0 or j >= len(units):
+                rejected_records.append({**base_record, "reason": "edge-no-bracket-anchors"})
+                i = j
+                continue
+
+            left_raw = units[i - 1]
+            right_raw = units[j]
+            base_record["left_anchor_raw_id"] = left_raw.id
+            base_record["right_anchor_raw_id"] = right_raw.id
+
+            if not _is_valid_positive_raw(left_raw) or not _is_valid_positive_raw(right_raw):
+                rejected_records.append({**base_record, "reason": "invalid-anchor-raw-timing"})
+                i = j
+                continue
+            try:
+                window.source_sample(round(left_raw.start_s * rate))
+                window.source_sample(round(left_raw.end_s * rate))
+                window.source_sample(round(right_raw.start_s * rate))
+                window.source_sample(round(right_raw.end_s * rate))
+            except ValueError:
+                rejected_records.append({**base_record, "reason": "invalid-anchor-raw-timing"})
+                i = j
+                continue
+
+            left_eff_indices = raw_to_eff.get(left_raw.id, [])
+            right_eff_indices = raw_to_eff.get(right_raw.id, [])
+            if len(left_eff_indices) != 1 or len(right_eff_indices) != 1:
+                rejected_records.append({**base_record, "reason": "anchor-link-not-adjacent-one-to-one"})
+                i = j
+                continue
+            left_idx, right_idx = left_eff_indices[0], right_eff_indices[0]
+            left_eff, right_eff = effective[left_idx], effective[right_idx]
+            base_record["left_anchor_effective_id"] = left_eff.id
+            base_record["right_anchor_effective_id"] = right_eff.id
+            if left_eff.raw_ids != (left_raw.id,) or right_eff.raw_ids != (right_raw.id,) or right_idx != left_idx + 1:
+                rejected_records.append({**base_record, "reason": "anchor-link-not-adjacent-one-to-one"})
+                i = j
+                continue
+            if not lexical_match or any(
+                lexical_chars(raw.text) != lexical_chars(eff.timing.text)
+                for raw, eff in ((left_raw, left_eff), (right_raw, right_eff))
+            ):
+                rejected_records.append({**base_record, "reason": "source-text-mismatch"})
+                i = j
+                continue
+
+            left_start_ms, left_end_ms = left_eff.timing.start_ms, left_eff.timing.end_ms
+            right_start_ms, right_end_ms = right_eff.timing.start_ms, right_eff.timing.end_ms
+            base_record["window_ms"] = [left_start_ms, right_end_ms]
+            base_record["free_gap_ms"] = [left_end_ms, right_start_ms]
+
+            if (left_idx > 0 and effective[left_idx - 1].timing.start_ms > left_start_ms) or (
+                right_idx + 1 < len(effective) and right_start_ms > effective[right_idx + 1].timing.start_ms
+            ):
+                rejected_records.append({**base_record, "reason": "preexisting-order-conflict"})
+                i = j
+                continue
+
+            gap_ms = right_start_ms - left_end_ms
+            if gap_ms < policy.min_token_ms * len(omitted):
+                rejected_records.append({**base_record, "reason": "insufficient-gap"})
+                i = j
+                continue
+
+            if any(
+                u.timing.end_ms > left_end_ms and u.timing.start_ms < right_start_ms
+                for idx, u in enumerate(effective)
+                if idx not in (left_idx, right_idx)
+            ):
+                rejected_records.append({**base_record, "reason": "gap-overlaps-existing-effective-unit"})
+                i = j
+                continue
+
+            window_ms = right_end_ms - left_start_ms
+            if not (policy.min_window_ms <= window_ms <= policy.max_window_ms):
+                rejected_records.append({**base_record, "reason": "window-out-of-bounds"})
+                i = j
+                continue
+
+            try:
+                omitted_pts_ms = [round(window.source_sample(round(u.start_s * rate)) * 1000 / rate) for u in omitted]
+            except ValueError:
+                rejected_records.append({**base_record, "reason": "raw-timing-outside-model-input"})
+                i = j
+                continue
+
+            if any(not (left_end_ms <= pt <= right_start_ms) for pt in omitted_pts_ms):
+                rejected_records.append({**base_record, "reason": "raw-point-outside-anchor-gap"})
+                i = j
+                continue
+
+            slice_start = round(left_start_ms * rate / 1000)
+            slice_end = round(right_end_ms * rate / 1000)
+            if not (
+                0 <= slice_start < slice_end <= sample_count
+                and window.input_range.start <= slice_start
+                and slice_end <= window.input_range.end
+            ):
+                rejected_records.append({**base_record, "reason": "window-outside-span-samples"})
+                i = j
+                continue
+
+            expected_tokens = (left_raw.text, *(u.text for u in omitted), right_raw.text)
+            if any(not lexical_chars(u.text) for u in omitted) or any(
+                not lexical_chars(tok) for tok in expected_tokens
+            ):
+                rejected_records.append({**base_record, "reason": "no-lexical-gain"})
+                i = j
+                continue
+
+            if not span.language or span.language not in QWEN_ALIGNMENT_LANGUAGES:
+                rejected_records.append({**base_record, "reason": "unsupported-span-language"})
+                i = j
+                continue
+
+            if speech is not None and policy.require_speech_when_available:
+                if _speech_overlap_ms(left_end_ms, right_start_ms, speech) <= 0:
+                    rejected_records.append({**base_record, "reason": "speech-absent-in-gap"})
+                    i = j
+                    continue
+
+            eligible.append(
+                _CandidateGroup(
+                    span=span,
+                    left_raw=left_raw,
+                    right_raw=right_raw,
+                    omitted=omitted,
+                    left_eff_index=left_idx,
+                    right_eff_index=right_idx,
+                    left_eff=left_eff,
+                    right_eff=right_eff,
+                    slice_start_sample=slice_start,
+                    slice_end_sample=slice_end,
+                    expected_tokens=expected_tokens,
+                    retry_text=_retry_text(expected_tokens, span.language),
+                )
+            )
+            i = j
+
+    return eligible, rejected_records, total_zero_raw, total_groups
+
+
+def recover_artifact(
+    artifact: AcousticArtifact,
+    waveform: ndarray,
+    aligner: AlignerFn,
+    *,
+    policy: RecoveryPolicy = RecoveryPolicy(),
+    runtime_metadata: dict[str, Any] | None = None,
+    speech_intervals_ms: tuple[tuple[int, int], ...] | None = None,
+) -> AcousticArtifact:
+    """Run targeted ForcedAligner recovery on eligible bracketed zero-duration raw units."""
+    if artifact.raw_spans is None:
+        raise ValueError("recovery requires raw timing evidence")
+    if artifact.to_transcript().metadata.get("recovery") is not None:
+        raise ValueError("already recovered; replay from an unrecovered acoustic artifact")
+    manifest = artifact.to_dict()["manifest"]
+    if (manifest.get("engine") is not None and manifest.get("engine") != "qwen3-asr") or not artifact.engine.startswith(
+        "qwen3-asr"
+    ):
+        raise ValueError("targeted ForcedAligner recovery supports only Qwen3-ASR artifacts")
+
+    timeline = artifact.audio.timeline
+    rate = timeline.sample_rate
+    if getattr(waveform, "ndim", None) != 1 or len(waveform) != timeline.sample_count:
+        raise ValueError("recovery waveform does not match acoustic artifact sample count")
+
+    if speech_intervals_ms is not None:
+        speech = speech_intervals_ms
+        speech_source = "explicit"
+    else:
+        speech = _extract_speech_intervals(artifact)
+        speech_source = "artifact.metadata.refinement.speech_intervals_ms" if speech is not None else None
+
+    eligible, rejected_records, total_zero_raw, total_groups = _screen_groups(artifact, policy, speech)
+    insertions: dict[int, list[EffectiveUnit]] = {}
+    audit_groups: list[dict[str, Any]] = list(rejected_records)
+    accepted_raw_ids: list[str] = []
+    attempted_raw_units = 0
+    accepted_groups = 0
+    rejected_after_align = 0
+    rejected_after_align_raw = 0
+
+    for cand in eligible:
+        attempted_raw_units += len(cand.omitted)
+        local_wave = waveform[cand.slice_start_sample : cand.slice_end_sample]
+        offset_s = cand.slice_start_sample / rate
+        left_start_ms, left_end_ms = cand.left_eff.timing.start_ms, cand.left_eff.timing.end_ms
+        right_start_ms, right_end_ms = cand.right_eff.timing.start_ms, cand.right_eff.timing.end_ms
+
+        returned = aligner(local_wave, rate, cand.retry_text, cand.span.language)
+        returned_audit = [
+            {"text": item.text, "start_s": raw_number(item.start_s), "end_s": raw_number(item.end_s)}
+            for item in returned
+        ]
+        record: dict[str, Any] = {
+            "span_id": cand.span.id,
+            "left_anchor_raw_id": cand.left_raw.id,
+            "right_anchor_raw_id": cand.right_raw.id,
+            "left_anchor_effective_id": cand.left_eff.id,
+            "right_anchor_effective_id": cand.right_eff.id,
+            "omitted_raw_ids": [u.id for u in cand.omitted],
+            "omitted_tokens": [u.text for u in cand.omitted],
+            "input_sample_range": [cand.slice_start_sample, cand.slice_end_sample],
+            "sample_rate": rate,
+            "window_ms": [left_start_ms, right_end_ms],
+            "free_gap_ms": [left_end_ms, right_start_ms],
+            "retry_text": cand.retry_text,
+            "expected_tokens": list(cand.expected_tokens),
+            "returned_local_timestamps": returned_audit,
+            "stage": "alignment",
+        }
+
+        reason = _verify_candidate_alignment(cand, returned, offset_s, policy, speech)
+        if reason is not None:
+            record["status"] = "rejected"
+            record["reason"] = reason
+            audit_groups.append(record)
+            rejected_after_align += 1
+            rejected_after_align_raw += len(cand.omitted)
+            continue
+
+        new_units: list[EffectiveUnit] = []
+        recovered_audit: list[dict[str, Any]] = []
+        for raw_unit, item in zip(cand.omitted, returned[1:-1], strict=True):
+            assert item.start_s is not None and item.end_s is not None
+            start_ms = round((offset_s + item.start_s) * 1000)
+            end_ms = round((offset_s + item.end_s) * 1000)
+            unit_id = f"recovered:{raw_unit.id}"
+            new_units.append(
+                EffectiveUnit(unit_id, TimedUnit(raw_unit.text, start_ms, end_ms, None), (raw_unit.id,), "word")
+            )
+            recovered_audit.append(
+                {"id": unit_id, "raw_id": raw_unit.id, "text": raw_unit.text, "start_ms": start_ms, "end_ms": end_ms}
+            )
+            accepted_raw_ids.append(raw_unit.id)
+
+        insertions[cand.left_eff_index] = new_units
+        record["status"] = "accepted"
+        record["reason"] = None
+        record["recovered_units"] = recovered_audit
+        audit_groups.append(record)
+        accepted_groups += 1
+
+    new_effective: list[EffectiveUnit] = []
+    for idx, unit in enumerate(artifact.effective_units):
+        new_effective.append(unit)
+        if idx in insertions:
+            new_effective.extend(insertions[idx])
+
+    rejection_reasons = Counter(g["reason"] for g in audit_groups if g["status"] == "rejected" and g.get("reason"))
+    recovery_metadata: dict[str, Any] = {
+        "algorithm": ALGORITHM,
+        "policy": asdict(policy),
+        "runtime": runtime_metadata,
+        "speech_evidence_source": speech_source,
+        "summary": {
+            "total_zero_duration_unlinked_raw_units": total_zero_raw,
+            "total_zero_duration_groups": total_groups,
+            "screened_out_groups": len(rejected_records),
+            "attempted_groups": len(eligible),
+            "accepted_groups": accepted_groups,
+            "rejected_groups": rejected_after_align,
+            "attempted_raw_units": attempted_raw_units,
+            "accepted_raw_units": len(accepted_raw_ids),
+            "rejected_raw_units": rejected_after_align_raw,
+            "rejection_reasons": dict(rejection_reasons),
+        },
+        "accepted_raw_ids": accepted_raw_ids,
+        "groups": audit_groups,
+    }
+    return artifact.with_recovered_units(tuple(new_effective), recovery_metadata)
+
+
+def _verify_candidate_alignment(
+    cand: _CandidateGroup,
+    returned: tuple[LocalTimedUnit, ...],
+    offset_s: float,
+    policy: RecoveryPolicy,
+    speech: tuple[tuple[int, int], ...] | None,
+) -> str | None:
+    if len(returned) != len(cand.expected_tokens):
+        return "token-sequence-mismatch"
+    if tuple(item.text for item in returned) != cand.expected_tokens:
+        return "token-sequence-mismatch"
+    if tuple(lexical_chars(item.text) for item in returned) != tuple(lexical_chars(t) for t in cand.expected_tokens):
+        return "token-sequence-mismatch"
+
+    left_start_ms, left_end_ms = cand.left_eff.timing.start_ms, cand.left_eff.timing.end_ms
+    right_start_ms, right_end_ms = cand.right_eff.timing.start_ms, cand.right_eff.timing.end_ms
+
+    intervals: list[tuple[int, int]] = []
+    for item in returned:
+        if (
+            item.start_s is None
+            or item.end_s is None
+            or not isfinite(item.start_s)
+            or not isfinite(item.end_s)
+            or item.start_s < 0.0
+            or item.end_s <= item.start_s
+        ):
+            return "invalid-or-out-of-window-interval"
+        start_ms = round((offset_s + item.start_s) * 1000)
+        end_ms = round((offset_s + item.end_s) * 1000)
+        if not (left_start_ms <= start_ms < end_ms <= right_end_ms):
+            return "invalid-or-out-of-window-interval"
+        intervals.append((start_ms, end_ms))
+
+    for prev, curr in zip(intervals, intervals[1:]):
+        if prev[1] > curr[0]:
+            return "non-monotonic-or-overlapping-returned-intervals"
+
+    pred_left, pred_right = intervals[0], intervals[-1]
+    tol = policy.anchor_tolerance_ms
+    if (
+        abs(pred_left[0] - left_start_ms) > tol
+        or abs(pred_left[1] - left_end_ms) > tol
+        or abs(pred_right[0] - right_start_ms) > tol
+        or abs(pred_right[1] - right_end_ms) > tol
+    ):
+        return "anchor-drift-over-tolerance"
+
+    for start_ms, end_ms in intervals[1:-1]:
+        if end_ms - start_ms < policy.min_token_ms:
+            return "recovered-token-too-short"
+        if start_ms < left_end_ms or end_ms > right_start_ms:
+            return "recovered-token-outside-original-gap"
+        if speech is not None and policy.require_speech_when_available:
+            if _speech_overlap_ms(start_ms, end_ms, speech) <= 0:
+                return "recovered-token-speech-absent"
+
+    return None
+
+
+def recover_from_audio(
+    artifact: AcousticArtifact,
+    audio: AudioSource,
+    config: AppConfig,
+    config_base: Path,
+    *,
+    policy: RecoveryPolicy = RecoveryPolicy(),
+) -> AcousticArtifact:
+    """Validate audio identity and runtime manifest, then run local-only ForcedAligner recovery."""
+    import numpy as np
+
+    if AudioReference.from_audio(audio) != artifact.audio:
+        raise ValueError("recovery requires the original normalized audio asset")
+    runtime = resolve_recovery_runtime(artifact, config, config_base)
+    with wave.open(str(audio.path), "rb") as wav:
+        waveform = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2").astype(np.float32) / 32768
+    speech = _extract_speech_intervals(artifact)
+    eligible, _, _, _ = _screen_groups(artifact, policy, speech)
+    if not eligible:
+        return recover_artifact(
+            artifact,
+            waveform,
+            lambda *_args: (),
+            policy=policy,
+            runtime_metadata=runtime.to_dict(),
+        )
+    with open_qwen_aligner(runtime) as aligner:
+        return recover_artifact(
+            artifact,
+            waveform,
+            aligner,
+            policy=policy,
+            runtime_metadata=runtime.to_dict(),
+        )

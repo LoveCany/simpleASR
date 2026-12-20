@@ -80,3 +80,44 @@ def replay_refinement(
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(render_ass(cues, config.subtitle, source.stem), encoding="utf-8-sig")
     return len(cues)
+
+
+def replay_recovery(
+    original: Path,
+    source: Path,
+    output: Path,
+    acoustic_json: Path,
+    config: AppConfig,
+    config_base: Path,
+    review_json: Path | None = None,
+    *,
+    config_path: Path | None = None,
+    anchor_tolerance_ms: int | None = None,
+) -> tuple[int, dict[str, object]]:
+    """Replay opt-in targeted ForcedAligner recovery without rerunning ASR."""
+    from .recovery import RecoveryPolicy, recover_from_audio
+
+    protected = {original.resolve(), source.resolve()}
+    if config_path is not None:
+        protected.add(config_path.resolve())
+    outputs = [p.resolve() for p in (output, acoustic_json, review_json) if p is not None]
+    if len(set(outputs)) != len(outputs) or set(outputs) & protected:
+        raise ValueError("recovery output paths must be distinct from input artifact, media, config, and each other")
+    for path in outputs:
+        if path.exists():
+            raise ValueError(f"recovery output already exists: {path}")
+    policy = (
+        RecoveryPolicy() if anchor_tolerance_ms is None else RecoveryPolicy(anchor_tolerance_ms=anchor_tolerance_ms)
+    )
+    artifact = load_artifact(original)
+    with open_media(source) as media:
+        recovered = recover_from_audio(artifact, media.decode_audio(), config, config_base, policy=policy)
+    write_artifact(acoustic_json, recovered)
+    recovered.require_renderable()
+    transcript = recovered.to_transcript()
+    cues = transcript_to_cues(transcript, config.subtitle)
+    if review_json:
+        write_review(review_json, build_review(source, transcript, cues, config.subtitle))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(render_ass(cues, config.subtitle, source.stem), encoding="utf-8-sig")
+    return len(cues), recovered.to_transcript().metadata["recovery"]["summary"]

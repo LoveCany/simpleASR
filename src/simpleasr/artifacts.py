@@ -260,6 +260,84 @@ class AcousticArtifact:
         metadata["refinement"] = refinement
         return replace(self, effective_units=units, _metadata_json=_json_object(metadata))
 
+    def with_recovered_units(self, units: tuple[EffectiveUnit, ...], recovery: dict[str, Any]) -> AcousticArtifact:
+        """Non-destructive additive recovery for omitted zero-duration model-input word units."""
+        metadata = json.loads(self._metadata_json)
+        if metadata.get("recovery") is not None:
+            raise ValueError("already recovered; replay from an unrecovered acoustic artifact")
+        _json_object(recovery)
+        if self.raw_spans is None:
+            raise ValueError("recovery requires raw timing evidence")
+        if not isinstance(units, tuple) or not all(isinstance(u, EffectiveUnit) for u in units):
+            raise ValueError("recovered effective units must be a tuple of EffectiveUnit")
+        old_ids = {u.id for u in self.effective_units}
+        if tuple(u for u in units if u.id in old_ids) != self.effective_units:
+            raise ValueError("recovery must preserve all existing effective units and their order unchanged")
+        raw_lookup = {raw.id: (span, raw) for span in self.raw_spans for raw in span.units}
+        raw_positions = {raw.id: (span.id, i) for span in self.raw_spans for i, raw in enumerate(span.units)}
+        old_linked = {raw_id for u in self.effective_units for raw_id in u.raw_ids}
+        seen_new_raw: set[str] = set()
+        rate = self.audio.timeline.sample_rate
+        duration_ms = round(float(self.audio.timeline.duration_s) * 1000)
+        for index, unit in enumerate(units):
+            if unit.id in old_ids:
+                continue
+            if len(unit.raw_ids) != 1:
+                raise ValueError("recovered effective unit must link to a single raw timing unit")
+            raw_id = unit.raw_ids[0]
+            if raw_id not in raw_lookup:
+                raise ValueError("recovered effective unit references unknown raw timing")
+            if raw_id in old_linked or raw_id in seen_new_raw:
+                raise ValueError("recovered effective unit duplicates an existing raw link")
+            span, raw_unit = raw_lookup[raw_id]
+            if span.coordinates != "model-input" or span.granularity != "word" or span.window is None:
+                raise ValueError("recovered effective unit must reference a model-input word span")
+            if unit.granularity != "word":
+                raise ValueError("recovered effective unit must have word granularity")
+            if (
+                type(raw_unit.start_s) not in (int, float)
+                or type(raw_unit.end_s) not in (int, float)
+                or raw_unit.start_s < 0
+                or raw_unit.start_s != raw_unit.end_s
+            ):
+                raise ValueError("recovered effective unit must reference a zero-duration raw timing unit")
+            span.window.source_sample(round(raw_unit.start_s * rate))
+            if unit.timing.text != raw_unit.text:
+                raise ValueError("recovered effective unit text must match its raw timing unit")
+            if (
+                unit.timing.start_ms < 0
+                or unit.timing.end_ms <= unit.timing.start_ms
+                or unit.timing.end_ms > duration_ms
+            ):
+                raise ValueError("recovered effective unit timing must be positive and within audio")
+            if index == 0 or index + 1 >= len(units):
+                raise ValueError("recovered effective unit must be bracketed by existing units")
+            previous, following = units[index - 1], units[index + 1]
+            span_id, raw_index = raw_positions[raw_id]
+            if (
+                len(previous.raw_ids) != 1
+                or len(following.raw_ids) != 1
+                or raw_positions.get(previous.raw_ids[0]) != (span_id, raw_index - 1)
+                or raw_positions.get(following.raw_ids[0]) != (span_id, raw_index + 1)
+            ):
+                raise ValueError("recovered effective units must preserve contiguous same-span raw order")
+            if units[index - 1].timing.end_ms > unit.timing.start_ms:
+                raise ValueError("recovered effective unit overlaps or precedes previous unit")
+            if unit.timing.end_ms > units[index + 1].timing.start_ms:
+                raise ValueError("recovered effective unit overlaps or follows next unit")
+            if any(
+                old.timing.start_ms < unit.timing.end_ms and old.timing.end_ms > unit.timing.start_ms
+                for old in self.effective_units
+            ):
+                raise ValueError("recovered effective unit overlaps an existing unit")
+            start_ms = round(span.window.input_range.start * 1000 / rate)
+            end_ms = round(span.window.input_range.end * 1000 / rate)
+            if not start_ms <= unit.timing.start_ms < unit.timing.end_ms <= end_ms:
+                raise ValueError("recovered effective unit lies outside its source span")
+            seen_new_raw.add(raw_id)
+        metadata["recovery"] = recovery
+        return replace(self, effective_units=units, _metadata_json=_json_object(metadata))
+
     @property
     def issues(self) -> tuple[Issue, ...]:
         # Non-destructive QA: report anomalies; do not clip/sort/repair or enforce
