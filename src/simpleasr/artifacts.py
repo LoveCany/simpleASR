@@ -260,8 +260,20 @@ class AcousticArtifact:
         metadata["refinement"] = refinement
         return replace(self, effective_units=units, _metadata_json=_json_object(metadata))
 
-    def with_recovered_units(self, units: tuple[EffectiveUnit, ...], recovery: dict[str, Any]) -> AcousticArtifact:
-        """Non-destructive additive recovery for omitted zero-duration model-input word units."""
+    def with_recovered_units(
+        self,
+        units: tuple[EffectiveUnit, ...],
+        recovery: dict[str, Any],
+        *,
+        revised_anchor_ids: frozenset[str] = frozenset(),
+    ) -> AcousticArtifact:
+        """Non-destructive additive recovery for omitted zero-duration model-input word units.
+
+        By default every original effective unit must remain byte-identical. Only when
+        ``revised_anchor_ids`` is explicitly supplied may those directly adjacent original
+        word anchors shrink to a strict sub-interval of their original effective timing,
+        preserving IDs, text, confidence, granularity, and raw evidence links unchanged.
+        """
         metadata = json.loads(self._metadata_json)
         if metadata.get("recovery") is not None:
             raise ValueError("already recovered; replay from an unrecovered acoustic artifact")
@@ -270,13 +282,40 @@ class AcousticArtifact:
             raise ValueError("recovery requires raw timing evidence")
         if not isinstance(units, tuple) or not all(isinstance(u, EffectiveUnit) for u in units):
             raise ValueError("recovered effective units must be a tuple of EffectiveUnit")
-        old_ids = {u.id for u in self.effective_units}
-        if tuple(u for u in units if u.id in old_ids) != self.effective_units:
-            raise ValueError("recovery must preserve all existing effective units and their order unchanged")
+        old_by_id = {u.id: u for u in self.effective_units}
+        old_ids = set(old_by_id)
+        if not set(revised_anchor_ids) <= old_ids:
+            raise ValueError("revised anchor IDs must reference existing effective units")
+        kept_old = tuple(u for u in units if u.id in old_ids)
+        if not revised_anchor_ids:
+            if kept_old != self.effective_units:
+                raise ValueError("recovery must preserve all existing effective units and their order unchanged")
+        else:
+            if tuple(u.id for u in kept_old) != tuple(u.id for u in self.effective_units):
+                raise ValueError("recovery must preserve all existing effective unit IDs and their order")
+            for old_u, new_u in zip(self.effective_units, kept_old, strict=True):
+                if old_u.id not in revised_anchor_ids:
+                    if new_u != old_u:
+                        raise ValueError("recovery must preserve unrelated existing effective units unchanged")
+                    continue
+                if (
+                    new_u.raw_ids != old_u.raw_ids
+                    or len(new_u.raw_ids) != 1
+                    or new_u.granularity != old_u.granularity
+                    or new_u.granularity != "word"
+                    or new_u.timing.text != old_u.timing.text
+                    or new_u.timing.confidence != old_u.timing.confidence
+                ):
+                    raise ValueError("revised anchor must preserve text, confidence, granularity, and raw links")
+                if (new_u.timing.start_ms, new_u.timing.end_ms) == (old_u.timing.start_ms, old_u.timing.end_ms):
+                    raise ValueError("revised anchor must record an actual effective timing change")
+                if not (old_u.timing.start_ms <= new_u.timing.start_ms < new_u.timing.end_ms <= old_u.timing.end_ms):
+                    raise ValueError("revised anchor timing must stay a positive sub-interval of its original timing")
         raw_lookup = {raw.id: (span, raw) for span in self.raw_spans for raw in span.units}
         raw_positions = {raw.id: (span.id, i) for span in self.raw_spans for i, raw in enumerate(span.units)}
         old_linked = {raw_id for u in self.effective_units for raw_id in u.raw_ids}
         seen_new_raw: set[str] = set()
+        adjacent_to_recovered: set[str] = set()
         rate = self.audio.timeline.sample_rate
         duration_ms = round(float(self.audio.timeline.duration_s) * 1000)
         for index, unit in enumerate(units):
@@ -313,6 +352,10 @@ class AcousticArtifact:
             if index == 0 or index + 1 >= len(units):
                 raise ValueError("recovered effective unit must be bracketed by existing units")
             previous, following = units[index - 1], units[index + 1]
+            if previous.id in old_ids:
+                adjacent_to_recovered.add(previous.id)
+            if following.id in old_ids:
+                adjacent_to_recovered.add(following.id)
             span_id, raw_index = raw_positions[raw_id]
             if (
                 len(previous.raw_ids) != 1
@@ -326,8 +369,10 @@ class AcousticArtifact:
             if unit.timing.end_ms > units[index + 1].timing.start_ms:
                 raise ValueError("recovered effective unit overlaps or follows next unit")
             if any(
-                old.timing.start_ms < unit.timing.end_ms and old.timing.end_ms > unit.timing.start_ms
-                for old in self.effective_units
+                other_idx != index
+                and other.timing.start_ms < unit.timing.end_ms
+                and other.timing.end_ms > unit.timing.start_ms
+                for other_idx, other in enumerate(units)
             ):
                 raise ValueError("recovered effective unit overlaps an existing unit")
             start_ms = round(span.window.input_range.start * 1000 / rate)
@@ -335,6 +380,8 @@ class AcousticArtifact:
             if not start_ms <= unit.timing.start_ms < unit.timing.end_ms <= end_ms:
                 raise ValueError("recovered effective unit lies outside its source span")
             seen_new_raw.add(raw_id)
+        if revised_anchor_ids and not (revised_anchor_ids <= adjacent_to_recovered):
+            raise ValueError("revised anchors must be directly adjacent to newly recovered units")
         metadata["recovery"] = recovery
         return replace(self, effective_units=units, _metadata_json=_json_object(metadata))
 

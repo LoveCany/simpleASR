@@ -8,7 +8,7 @@ import unicodedata
 import wave
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
 from math import isfinite
 from pathlib import Path
@@ -38,6 +38,7 @@ ALGORITHM = "qwen3-forced-aligner-zero-duration-recovery-v1"
 AlignerFn = Callable[["ndarray", int, str, str], tuple[LocalTimedUnit, ...]]
 _JAPANESE_RETRY_SEPARATORS = (" ", "、", ",")
 MAX_CONTEXT_TOKENS = 3
+MAX_ANCHOR_SHIFT_MS = 480
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,9 +49,17 @@ class RecoveryPolicy:
     anchor_tolerance_ms: int = 240
     require_speech_when_available: bool = True
     context_tokens: int = 0
+    max_anchor_shift_ms: int = 0
 
     def __post_init__(self) -> None:
-        for name in ("min_token_ms", "min_window_ms", "max_window_ms", "anchor_tolerance_ms", "context_tokens"):
+        for name in (
+            "min_token_ms",
+            "min_window_ms",
+            "max_window_ms",
+            "anchor_tolerance_ms",
+            "context_tokens",
+            "max_anchor_shift_ms",
+        ):
             value = getattr(self, name)
             if type(value) is not int:
                 raise ValueError(f"recovery policy {name} must be an integer")
@@ -66,6 +75,10 @@ class RecoveryPolicy:
             raise ValueError("recovery policy require_speech_when_available must be true or false")
         if not (0 <= self.context_tokens <= MAX_CONTEXT_TOKENS):
             raise ValueError(f"recovery policy context_tokens must be between 0 and {MAX_CONTEXT_TOKENS}")
+        if not (0 <= self.max_anchor_shift_ms <= MAX_ANCHOR_SHIFT_MS):
+            raise ValueError(f"recovery policy max_anchor_shift_ms must be between 0 and {MAX_ANCHOR_SHIFT_MS}")
+        if self.max_anchor_shift_ms > 0 and self.context_tokens < 1:
+            raise ValueError("recovery policy max_anchor_shift_ms > 0 requires context_tokens >= 1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,12 +263,8 @@ def open_qwen_aligner(runtime: RecoveryRuntime) -> Iterator[AlignerFn]:
                 logging.getLogger(__name__).exception("Could not clear CUDA cache after recovery")
 
 
-def _extract_speech_intervals(artifact: AcousticArtifact) -> tuple[tuple[int, int], ...] | None:
-    refinement = artifact.to_transcript().metadata.get("refinement")
-    if not isinstance(refinement, dict) or refinement.get("abstained"):
-        return None
-    raw = refinement.get("speech_intervals_ms")
-    if not isinstance(raw, list):
+def _normalize_speech_intervals(raw: Any) -> tuple[tuple[int, int], ...] | None:
+    if not isinstance(raw, (list, tuple)):
         return None
     intervals: list[tuple[int, int]] = []
     for item in raw:
@@ -270,6 +279,16 @@ def _extract_speech_intervals(artifact: AcousticArtifact) -> tuple[tuple[int, in
         else:
             return None
     return tuple(intervals)
+
+
+def _extract_speech_intervals(artifact: AcousticArtifact) -> tuple[tuple[int, int], ...] | None:
+    refinement = artifact.to_transcript().metadata.get("refinement")
+    if not isinstance(refinement, dict) or refinement.get("abstained"):
+        return None
+    raw = refinement.get("speech_intervals_ms")
+    if not isinstance(raw, list):
+        return None
+    return _normalize_speech_intervals(raw)
 
 
 def _speech_overlap_ms(start_ms: int, end_ms: int, speech: tuple[tuple[int, int], ...]) -> int:
@@ -416,6 +435,7 @@ class _CandidateGroup:
     retry_text: str
     run_base_attempt: bool = True
     context_windows: tuple[_ContextWindow, ...] = ()
+    anchor_gap: bool = False
 
 
 def _build_context_windows(
@@ -673,7 +693,119 @@ def _screen_groups(
 
             gap_ms = right_start_ms - left_end_ms
             if gap_ms < policy.min_token_ms * len(omitted):
-                rejected_records.append({**base_record, "reason": "insufficient-gap"})
+                if policy.max_anchor_shift_ms == 0:
+                    rejected_records.append({**base_record, "reason": "insufficient-gap"})
+                    i = j
+                    continue
+                if gap_ms < 0:
+                    rejected_records.append({**base_record, "reason": "preexisting-anchor-overlap"})
+                    i = j
+                    continue
+                max_l_shrink = min(
+                    policy.max_anchor_shift_ms, max(0, (left_end_ms - left_start_ms) - policy.min_token_ms)
+                )
+                max_r_shrink = min(
+                    policy.max_anchor_shift_ms, max(0, (right_end_ms - right_start_ms) - policy.min_token_ms)
+                )
+                if gap_ms + max_l_shrink + max_r_shrink < policy.min_token_ms * len(omitted):
+                    rejected_records.append({**base_record, "reason": "insufficient-gap"})
+                    i = j
+                    continue
+                if any(
+                    u.timing.end_ms > left_start_ms and u.timing.start_ms < right_end_ms
+                    for idx, u in enumerate(effective)
+                    if idx not in (left_idx, right_idx)
+                ):
+                    rejected_records.append({**base_record, "reason": "gap-overlaps-existing-effective-unit"})
+                    i = j
+                    continue
+                if right_end_ms - left_start_ms > policy.max_window_ms:
+                    rejected_records.append({**base_record, "reason": "window-out-of-bounds"})
+                    i = j
+                    continue
+                try:
+                    omitted_pts_ms = [
+                        round(window.source_sample(round(u.start_s * rate)) * 1000 / rate) for u in omitted
+                    ]
+                except ValueError:
+                    rejected_records.append({**base_record, "reason": "raw-timing-outside-model-input"})
+                    i = j
+                    continue
+                if any(not (left_start_ms <= pt <= right_end_ms) for pt in omitted_pts_ms):
+                    rejected_records.append({**base_record, "reason": "raw-point-outside-anchor-gap"})
+                    i = j
+                    continue
+                slice_start = round(left_start_ms * rate / 1000)
+                slice_end = round(right_end_ms * rate / 1000)
+                if not (
+                    0 <= slice_start < slice_end <= sample_count
+                    and window.input_range.start <= slice_start
+                    and slice_end <= window.input_range.end
+                ):
+                    rejected_records.append({**base_record, "reason": "window-outside-span-samples"})
+                    i = j
+                    continue
+                expected_tokens = (left_raw.text, *(u.text for u in omitted), right_raw.text)
+                if any(not lexical_chars(u.text) for u in omitted) or any(
+                    not lexical_chars(tok) for tok in expected_tokens
+                ):
+                    rejected_records.append({**base_record, "reason": "no-lexical-gain"})
+                    i = j
+                    continue
+                if not span.language or span.language not in QWEN_ALIGNMENT_LANGUAGES:
+                    rejected_records.append({**base_record, "reason": "unsupported-span-language"})
+                    i = j
+                    continue
+                if speech is None:
+                    rejected_records.append({**base_record, "reason": "speech-evidence-unavailable"})
+                    i = j
+                    continue
+                if _speech_overlap_ms(left_start_ms, right_end_ms, speech) <= 0:
+                    rejected_records.append({**base_record, "reason": "speech-absent-in-window"})
+                    i = j
+                    continue
+                context_windows = _build_context_windows(
+                    span,
+                    i - 1,
+                    j,
+                    left_idx,
+                    right_idx,
+                    omitted,
+                    effective,
+                    raw_to_eff,
+                    rate,
+                    sample_count,
+                    policy,
+                )
+                usable_windows = tuple(
+                    cw
+                    for cw in context_windows
+                    if gap_ms + (max_l_shrink if cw.left_ctx_eff else 0) + (max_r_shrink if cw.right_ctx_eff else 0)
+                    >= policy.min_token_ms * len(omitted)
+                )
+                if not usable_windows:
+                    rejected_records.append({**base_record, "reason": "no-external-context-anchors"})
+                    i = j
+                    continue
+                eligible.append(
+                    _CandidateGroup(
+                        span=span,
+                        left_raw=left_raw,
+                        right_raw=right_raw,
+                        omitted=omitted,
+                        left_eff_index=left_idx,
+                        right_eff_index=right_idx,
+                        left_eff=left_eff,
+                        right_eff=right_eff,
+                        slice_start_sample=slice_start,
+                        slice_end_sample=slice_end,
+                        expected_tokens=expected_tokens,
+                        retry_text=_retry_text(expected_tokens, span.language),
+                        run_base_attempt=False,
+                        context_windows=usable_windows,
+                        anchor_gap=True,
+                    )
+                )
                 i = j
                 continue
 
@@ -816,6 +948,32 @@ def _align_with_separator_retry(
     return retry_text, returned, reason, tokenization_retry
 
 
+@dataclass(slots=True)
+class _AnchorRevisionSpec:
+    role: str
+    eff_index: int
+    eff_unit: EffectiveUnit
+    raw_unit: RawTiming
+    new_start_ms: int
+    new_end_ms: int
+    local_start_s: float
+    local_end_s: float
+
+
+@dataclass(slots=True)
+class _PendingAnchorGap:
+    cand: _CandidateGroup
+    cw: _ContextWindow
+    retry_text: str
+    revisions: tuple[_AnchorRevisionSpec, ...]
+    revised_eff_ids: frozenset[str]
+    referenced_eff_ids: frozenset[str]
+    new_units: list[EffectiveUnit]
+    recovered_audit: list[dict[str, Any]]
+    revised_anchors_audit: list[dict[str, Any]]
+    record: dict[str, Any]
+
+
 def recover_artifact(
     artifact: AcousticArtifact,
     waveform: ndarray,
@@ -842,16 +1000,24 @@ def recover_artifact(
         raise ValueError("recovery waveform does not match acoustic artifact sample count")
 
     if speech_intervals_ms is not None:
-        speech = speech_intervals_ms
-        speech_source = "explicit"
+        speech = _normalize_speech_intervals(speech_intervals_ms)
+        speech_source = "explicit" if speech is not None else None
     else:
         speech = _extract_speech_intervals(artifact)
         speech_source = "artifact.metadata.refinement.speech_intervals_ms" if speech is not None else None
 
     eligible, rejected_records, total_zero_raw, total_groups = _screen_groups(artifact, policy, speech)
+    standard_eligible = [cand for cand in eligible if not cand.anchor_gap]
+    anchor_gap_eligible = [cand for cand in eligible if cand.anchor_gap]
+
     insertions: dict[int, list[EffectiveUnit]] = {}
+    anchor_revisions: dict[int, tuple[int, int]] = {}
+    revised_anchor_eff_ids: set[str] = set()
+    top_level_revised_anchors: list[tuple[int, dict[str, Any]]] = []
     audit_groups: list[dict[str, Any]] = list(rejected_records)
     accepted_raw_ids: list[str] = []
+    r5_referenced_eff_ids: set[str] = set()
+
     attempted_raw_units = 0
     accepted_groups = 0
     rejected_after_align = 0
@@ -861,8 +1027,14 @@ def recover_artifact(
     context_retry_attempts = 0
     context_accepted_groups = 0
     context_accepted_raw_units = 0
+    anchor_gap_attempted_groups = 0
+    anchor_gap_accepted_groups = 0
+    anchor_gap_accepted_raw_units = 0
+    anchor_gap_rejected_groups = 0
+    anchor_gap_conflict_rejected_groups = 0
 
-    for cand in eligible:
+    # Phase 1: Standard Round 5 recovery path (unchanged; runs first and protects its anchors).
+    for cand in standard_eligible:
         attempted_raw_units += len(cand.omitted)
         left_start_ms, left_end_ms = cand.left_eff.timing.start_ms, cand.left_eff.timing.end_ms
         right_start_ms, right_end_ms = cand.right_eff.timing.start_ms, cand.right_eff.timing.end_ms
@@ -877,6 +1049,7 @@ def recover_artifact(
         winning_returned: tuple[LocalTimedUnit, ...] = ()
         winning_tok_retry: dict[str, Any] | None = None
         winning_omitted_slice: tuple[LocalTimedUnit, ...] = ()
+        winning_ctx_window: _ContextWindow | None = None
         final_reason: str | None = None
         accepted_via_context = False
 
@@ -977,6 +1150,7 @@ def recover_artifact(
                     winning_returned = ctx_returned
                     winning_tok_retry = ctx_tok_retry
                     winning_omitted_slice = ctx_returned[cw.left_anchor_pos + 1 : cw.right_anchor_pos]
+                    winning_ctx_window = cw
                     final_reason = None
                     accepted_via_context = True
                     break
@@ -1044,6 +1218,13 @@ def recover_artifact(
             accepted_raw_ids.append(raw_unit.id)
 
         insertions[cand.left_eff_index] = new_units
+        r5_referenced_eff_ids.add(cand.left_eff.id)
+        r5_referenced_eff_ids.add(cand.right_eff.id)
+        if winning_ctx_window is not None:
+            for eu in winning_ctx_window.left_ctx_eff:
+                r5_referenced_eff_ids.add(eu.id)
+            for eu in winning_ctx_window.right_ctx_eff:
+                r5_referenced_eff_ids.add(eu.id)
         record["status"] = "accepted"
         record["reason"] = None
         if accepted_via_context:
@@ -1054,12 +1235,304 @@ def recover_artifact(
         audit_groups.append(record)
         accepted_groups += 1
 
+    # Phase 2: Opt-in bounded anchor-gap joint re-alignment (only when max_anchor_shift_ms > 0).
+    pending_anchor_gap: list[_PendingAnchorGap] = []
+    for cand in anchor_gap_eligible:
+        attempted_raw_units += len(cand.omitted)
+        anchor_gap_attempted_groups += 1
+        context_retry_groups += 1
+        left_start_ms, left_end_ms = cand.left_eff.timing.start_ms, cand.left_eff.timing.end_ms
+        right_start_ms, right_end_ms = cand.right_eff.timing.start_ms, cand.right_eff.timing.end_ms
+        group_had_tok_retry = False
+
+        context_retries_audit = []
+        last_ctx_ag: (
+            tuple[
+                _ContextWindow,
+                str,
+                tuple[LocalTimedUnit, ...],
+                str | None,
+                dict[str, Any] | None,
+                tuple[_AnchorRevisionSpec, ...],
+            ]
+            | None
+        ) = None
+        winning_ag: (
+            tuple[
+                _ContextWindow,
+                str,
+                tuple[LocalTimedUnit, ...],
+                dict[str, Any] | None,
+                tuple[_AnchorRevisionSpec, ...],
+            ]
+            | None
+        ) = None
+
+        for cw in cand.context_windows:
+            context_retry_attempts += 1
+            ctx_wave = waveform[cw.slice_start_sample : cw.slice_end_sample]
+            ctx_offset_s = cw.slice_start_sample / rate
+            outer_anchors = tuple((idx, eu) for idx, eu in enumerate(cw.left_ctx_eff)) + tuple(
+                (cw.right_anchor_pos + 1 + idx, eu) for idx, eu in enumerate(cw.right_ctx_eff)
+            )
+
+            def _verify_ag(
+                ret: tuple[LocalTimedUnit, ...],
+                _cw: _ContextWindow = cw,
+                _off: float = ctx_offset_s,
+                _outer: tuple[tuple[int, EffectiveUnit], ...] = outer_anchors,
+            ) -> str | None:
+                err, _ = _evaluate_anchor_gap_window(cand, _cw, ret, _off, _outer, policy, speech)
+                return err
+
+            ctx_retry_text, ctx_returned, ctx_reason, ctx_tok_retry = _align_with_separator_retry(
+                ctx_wave,
+                rate,
+                cand.span.language,
+                cw.expected_tokens,
+                cw.retry_text,
+                aligner,
+                _verify_ag,
+            )
+            if ctx_tok_retry is not None:
+                group_had_tok_retry = True
+
+            revisions: tuple[_AnchorRevisionSpec, ...] = ()
+            if ctx_reason is None:
+                err_check, revisions = _evaluate_anchor_gap_window(
+                    cand, cw, ctx_returned, ctx_offset_s, outer_anchors, policy, speech
+                )
+                assert err_check is None
+
+            ctx_entry = {
+                "context_step": cw.context_step,
+                "left_context_raw_ids": [u.id for u in cw.left_ctx_raw],
+                "right_context_raw_ids": [u.id for u in cw.right_ctx_raw],
+                "left_context_effective_ids": [u.id for u in cw.left_ctx_eff],
+                "right_context_effective_ids": [u.id for u in cw.right_ctx_eff],
+                "input_sample_range": [cw.slice_start_sample, cw.slice_end_sample],
+                "window_ms": [cw.window_start_ms, cw.window_end_ms],
+                "retry_text": ctx_retry_text,
+                "expected_tokens": list(cw.expected_tokens),
+                "returned_local_timestamps": _audit_returned_timestamps(ctx_returned),
+                "status": "accepted" if ctx_reason is None else "rejected",
+                "reason": ctx_reason,
+            }
+            if ctx_tok_retry is not None:
+                ctx_entry["tokenization_retry"] = ctx_tok_retry
+            context_retries_audit.append(ctx_entry)
+            last_ctx_ag = (cw, ctx_retry_text, ctx_returned, ctx_reason, ctx_tok_retry, revisions)
+
+            if ctx_reason is None:
+                winning_ag = (cw, ctx_retry_text, ctx_returned, ctx_tok_retry, revisions)
+                break
+
+        if group_had_tok_retry:
+            tokenization_retry_groups += 1
+
+        if winning_ag is not None:
+            cw, w_retry_text, w_returned, w_tok_retry, w_revisions = winning_ag
+            w_reason: str | None = None
+        else:
+            assert last_ctx_ag is not None
+            cw, w_retry_text, w_returned, w_reason, w_tok_retry, w_revisions = last_ctx_ag
+
+        record = {
+            "span_id": cand.span.id,
+            "attempt_mode": "anchor-gap",
+            "left_anchor_raw_id": cand.left_raw.id,
+            "right_anchor_raw_id": cand.right_raw.id,
+            "left_anchor_effective_id": cand.left_eff.id,
+            "right_anchor_effective_id": cand.right_eff.id,
+            "original_anchors": {
+                "left": {
+                    "effective_id": cand.left_eff.id,
+                    "raw_id": cand.left_raw.id,
+                    "text": cand.left_eff.timing.text,
+                    "interval_ms": [left_start_ms, left_end_ms],
+                },
+                "right": {
+                    "effective_id": cand.right_eff.id,
+                    "raw_id": cand.right_raw.id,
+                    "text": cand.right_eff.timing.text,
+                    "interval_ms": [right_start_ms, right_end_ms],
+                },
+            },
+            "omitted_raw_ids": [u.id for u in cand.omitted],
+            "omitted_tokens": [u.text for u in cand.omitted],
+            "input_sample_range": [cw.slice_start_sample, cw.slice_end_sample],
+            "sample_rate": rate,
+            "window_ms": [cw.window_start_ms, cw.window_end_ms],
+            "free_gap_ms": [left_end_ms, right_start_ms],
+            "retry_text": w_retry_text,
+            "expected_tokens": list(cw.expected_tokens),
+            "returned_local_timestamps": _audit_returned_timestamps(w_returned),
+            "stage": "alignment",
+            "context_retries": context_retries_audit,
+        }
+        if w_tok_retry is not None:
+            record["tokenization_retry"] = w_tok_retry
+
+        if w_reason is not None:
+            record["status"] = "rejected"
+            record["reason"] = w_reason
+            audit_groups.append(record)
+            rejected_after_align += 1
+            rejected_after_align_raw += len(cand.omitted)
+            anchor_gap_rejected_groups += 1
+            continue
+
+        winning_offset_s = cw.slice_start_sample / rate
+        omitted_slice = w_returned[cw.left_anchor_pos + 1 : cw.right_anchor_pos]
+        new_units = []
+        recovered_audit = []
+        for raw_unit, item in zip(cand.omitted, omitted_slice, strict=True):
+            assert item.start_s is not None and item.end_s is not None
+            start_ms = round((winning_offset_s + item.start_s) * 1000)
+            end_ms = round((winning_offset_s + item.end_s) * 1000)
+            unit_id = f"recovered:{raw_unit.id}"
+            new_units.append(
+                EffectiveUnit(unit_id, TimedUnit(raw_unit.text, start_ms, end_ms, None), (raw_unit.id,), "word")
+            )
+            recovered_audit.append(
+                {
+                    "id": unit_id,
+                    "raw_id": raw_unit.id,
+                    "text": raw_unit.text,
+                    "start_ms": start_ms,
+                    "end_ms": end_ms,
+                    "model_returned_local_interval_s": [raw_number(item.start_s), raw_number(item.end_s)],
+                }
+            )
+
+        revised_anchors_audit = [
+            {
+                "effective_id": rev.eff_unit.id,
+                "raw_id": rev.raw_unit.id,
+                "span_id": cand.span.id,
+                "role": rev.role,
+                "text": rev.eff_unit.timing.text,
+                "before_ms": [rev.eff_unit.timing.start_ms, rev.eff_unit.timing.end_ms],
+                "after_ms": [rev.new_start_ms, rev.new_end_ms],
+                "delta_ms": [
+                    rev.new_start_ms - rev.eff_unit.timing.start_ms,
+                    rev.new_end_ms - rev.eff_unit.timing.end_ms,
+                ],
+                "group_omitted_raw_ids": [u.id for u in cand.omitted],
+                "input_sample_range": [cw.slice_start_sample, cw.slice_end_sample],
+                "retry_text": w_retry_text,
+                "context_step": cw.context_step,
+                "model_returned_local_interval_s": [raw_number(rev.local_start_s), raw_number(rev.local_end_s)],
+            }
+            for rev in w_revisions
+        ]
+        revised_ids = frozenset(rev.eff_unit.id for rev in w_revisions)
+        referenced_ids = frozenset(
+            (
+                cand.left_eff.id,
+                cand.right_eff.id,
+                *(eu.id for eu in cw.left_ctx_eff),
+                *(eu.id for eu in cw.right_ctx_eff),
+            )
+        )
+        pending_anchor_gap.append(
+            _PendingAnchorGap(
+                cand=cand,
+                cw=cw,
+                retry_text=w_retry_text,
+                revisions=w_revisions,
+                revised_eff_ids=revised_ids,
+                referenced_eff_ids=referenced_ids,
+                new_units=new_units,
+                recovered_audit=recovered_audit,
+                revised_anchors_audit=revised_anchors_audit,
+                record=record,
+            )
+        )
+
+    # Deterministic, order-independent conflict resolution for Phase 2 candidates:
+    # 1. Never revise an anchor referenced by an accepted standard (Round 5) recovery group.
+    surviving_anchor_gap: list[_PendingAnchorGap] = []
+    for item in pending_anchor_gap:
+        r5_conflicts = sorted(item.revised_eff_ids & r5_referenced_eff_ids)
+        if r5_conflicts:
+            item.record["status"] = "rejected"
+            item.record["reason"] = "anchor-conflict-with-standard-recovery"
+            item.record["conflict_anchor_effective_ids"] = r5_conflicts
+            item.record["proposed_revised_anchors"] = item.revised_anchors_audit
+            item.record["context_retries"][-1]["status"] = "rejected"
+            item.record["context_retries"][-1]["reason"] = "anchor-conflict-with-standard-recovery"
+            audit_groups.append(item.record)
+            rejected_after_align += 1
+            rejected_after_align_raw += len(item.cand.omitted)
+            anchor_gap_rejected_groups += 1
+            anchor_gap_conflict_rejected_groups += 1
+        else:
+            surviving_anchor_gap.append(item)
+
+    # 2. Symmetric abstention when two passing anchor-gap candidates touch an anchor either revises.
+    for idx_a, item_a in enumerate(surviving_anchor_gap):
+        conflict_anchors: set[str] = set()
+        conflict_groups: list[list[str]] = []
+        for idx_b, item_b in enumerate(surviving_anchor_gap):
+            if idx_a == idx_b:
+                continue
+            shared = (item_a.revised_eff_ids & item_b.referenced_eff_ids) | (
+                item_b.revised_eff_ids & item_a.referenced_eff_ids
+            )
+            if shared:
+                conflict_anchors.update(shared)
+                conflict_groups.append([u.id for u in item_b.cand.omitted])
+        if conflict_anchors:
+            item_a.record["status"] = "rejected"
+            item_a.record["reason"] = "conflicting-anchor-revision"
+            item_a.record["conflict_anchor_effective_ids"] = sorted(conflict_anchors)
+            item_a.record["conflict_with_omitted_raw_ids"] = conflict_groups
+            item_a.record["proposed_revised_anchors"] = item_a.revised_anchors_audit
+            item_a.record["context_retries"][-1]["status"] = "rejected"
+            item_a.record["context_retries"][-1]["reason"] = "conflicting-anchor-revision"
+            audit_groups.append(item_a.record)
+            rejected_after_align += 1
+            rejected_after_align_raw += len(item_a.cand.omitted)
+            anchor_gap_rejected_groups += 1
+            anchor_gap_conflict_rejected_groups += 1
+            continue
+
+        for rev, rev_audit in zip(item_a.revisions, item_a.revised_anchors_audit, strict=True):
+            anchor_revisions[rev.eff_index] = (rev.new_start_ms, rev.new_end_ms)
+            revised_anchor_eff_ids.add(rev.eff_unit.id)
+            top_level_revised_anchors.append((rev.eff_index, rev_audit))
+
+        insertions[item_a.cand.left_eff_index] = item_a.new_units
+        for raw_unit in item_a.cand.omitted:
+            accepted_raw_ids.append(raw_unit.id)
+        item_a.record["status"] = "accepted"
+        item_a.record["reason"] = None
+        item_a.record["accepted_attempt"] = "anchor-gap-context"
+        item_a.record["recovered_units"] = item_a.recovered_audit
+        item_a.record["revised_anchors"] = item_a.revised_anchors_audit
+        audit_groups.append(item_a.record)
+        accepted_groups += 1
+        context_accepted_groups += 1
+        context_accepted_raw_units += len(item_a.new_units)
+        anchor_gap_accepted_groups += 1
+        anchor_gap_accepted_raw_units += len(item_a.new_units)
+
     new_effective: list[EffectiveUnit] = []
+    ordered_accepted_raw_ids: list[str] = []
     for idx, unit in enumerate(artifact.effective_units):
-        new_effective.append(unit)
+        if idx in anchor_revisions:
+            new_s, new_e = anchor_revisions[idx]
+            new_effective.append(
+                replace(unit, timing=TimedUnit(unit.timing.text, new_s, new_e, unit.timing.confidence))
+            )
+        else:
+            new_effective.append(unit)
         if idx in insertions:
             new_effective.extend(insertions[idx])
+            ordered_accepted_raw_ids.extend(u.raw_ids[0] for u in insertions[idx])
 
+    top_level_revised_anchors.sort(key=lambda pair: pair[0])
     rejection_reasons = Counter(g["reason"] for g in audit_groups if g["status"] == "rejected" and g.get("reason"))
     recovery_metadata: dict[str, Any] = {
         "algorithm": ALGORITHM,
@@ -1074,19 +1547,168 @@ def recover_artifact(
             "accepted_groups": accepted_groups,
             "rejected_groups": rejected_after_align,
             "attempted_raw_units": attempted_raw_units,
-            "accepted_raw_units": len(accepted_raw_ids),
+            "accepted_raw_units": len(ordered_accepted_raw_ids),
             "rejected_raw_units": rejected_after_align_raw,
             "tokenization_retry_groups": tokenization_retry_groups,
             "context_retry_groups": context_retry_groups,
             "context_retry_attempts": context_retry_attempts,
             "context_accepted_groups": context_accepted_groups,
             "context_accepted_raw_units": context_accepted_raw_units,
+            "anchor_gap_attempted_groups": anchor_gap_attempted_groups,
+            "anchor_gap_accepted_groups": anchor_gap_accepted_groups,
+            "anchor_gap_accepted_raw_units": anchor_gap_accepted_raw_units,
+            "anchor_gap_rejected_groups": anchor_gap_rejected_groups,
+            "anchor_gap_conflict_rejected_groups": anchor_gap_conflict_rejected_groups,
+            "revised_anchor_count": len(top_level_revised_anchors),
             "rejection_reasons": dict(rejection_reasons),
         },
-        "accepted_raw_ids": accepted_raw_ids,
+        "accepted_raw_ids": ordered_accepted_raw_ids,
+        "revised_anchors": [entry for _, entry in top_level_revised_anchors],
         "groups": audit_groups,
     }
-    return artifact.with_recovered_units(tuple(new_effective), recovery_metadata)
+    return artifact.with_recovered_units(
+        tuple(new_effective),
+        recovery_metadata,
+        revised_anchor_ids=frozenset(revised_anchor_eff_ids),
+    )
+
+
+def _evaluate_anchor_gap_window(
+    cand: _CandidateGroup,
+    cw: _ContextWindow,
+    returned: tuple[LocalTimedUnit, ...],
+    offset_s: float,
+    outer_anchors: tuple[tuple[int, EffectiveUnit], ...],
+    policy: RecoveryPolicy,
+    speech: tuple[tuple[int, int], ...] | None,
+) -> tuple[str | None, tuple[_AnchorRevisionSpec, ...]]:
+    expected_tokens = cw.expected_tokens
+    if len(returned) != len(expected_tokens):
+        return "token-sequence-mismatch", ()
+    if tuple(item.text for item in returned) != expected_tokens:
+        return "token-sequence-mismatch", ()
+    if tuple(lexical_chars(item.text) for item in returned) != tuple(lexical_chars(t) for t in expected_tokens):
+        return "token-sequence-mismatch", ()
+
+    intervals: list[tuple[int, int]] = []
+    for item in returned:
+        if (
+            item.start_s is None
+            or item.end_s is None
+            or not isfinite(item.start_s)
+            or not isfinite(item.end_s)
+            or item.start_s < 0.0
+            or item.end_s <= item.start_s
+        ):
+            return "invalid-or-out-of-window-interval", ()
+        start_ms = round((offset_s + item.start_s) * 1000)
+        end_ms = round((offset_s + item.end_s) * 1000)
+        if not (cw.window_start_ms <= start_ms < end_ms <= cw.window_end_ms):
+            return "invalid-or-out-of-window-interval", ()
+        intervals.append((start_ms, end_ms))
+
+    for prev, curr in zip(intervals, intervals[1:]):
+        if prev[1] > curr[0]:
+            return "non-monotonic-or-overlapping-returned-intervals", ()
+
+    tol = policy.anchor_tolerance_ms
+    for pos, eff in outer_anchors:
+        pred = intervals[pos]
+        if abs(pred[0] - eff.timing.start_ms) > tol or abs(pred[1] - eff.timing.end_ms) > tol:
+            return "context-anchor-drift-over-tolerance", ()
+
+    if speech is None:
+        return "speech-evidence-unavailable", ()
+
+    left_start_ms, left_end_ms = cand.left_eff.timing.start_ms, cand.left_eff.timing.end_ms
+    right_start_ms, right_end_ms = cand.right_eff.timing.start_ms, cand.right_eff.timing.end_ms
+    omitted_intervals = intervals[cw.left_anchor_pos + 1 : cw.right_anchor_pos]
+    for start_ms, end_ms in omitted_intervals:
+        if end_ms - start_ms < policy.min_token_ms:
+            return "recovered-token-too-short", ()
+        if start_ms < left_start_ms or end_ms > right_end_ms:
+            return "recovered-token-outside-anchor-envelope", ()
+        if _speech_overlap_ms(start_ms, end_ms, speech) <= 0:
+            return "recovered-token-speech-absent", ()
+
+    left_implicated = omitted_intervals[0][0] < left_end_ms
+    right_implicated = omitted_intervals[-1][1] > right_start_ms
+    if not left_implicated and not right_implicated:
+        return "anchor-revision-not-implicated", ()
+
+    pred_left = intervals[cw.left_anchor_pos]
+    pred_right = intervals[cw.right_anchor_pos]
+    revisions: list[_AnchorRevisionSpec] = []
+
+    if left_implicated:
+        if not cw.left_ctx_eff:
+            return "revised-anchor-lacks-external-context", ()
+        if not (left_start_ms <= pred_left[0] < pred_left[1] < left_end_ms):
+            return "anchor-revision-out-of-bounds", ()
+        if abs(pred_left[0] - left_start_ms) > tol:
+            return "anchor-outer-boundary-drift-over-tolerance", ()
+        if (
+            abs(pred_left[0] - left_start_ms) > policy.max_anchor_shift_ms
+            or abs(pred_left[1] - left_end_ms) > policy.max_anchor_shift_ms
+        ):
+            return "anchor-shift-over-limit", ()
+        if pred_left[1] - pred_left[0] < policy.min_token_ms:
+            return "revised-anchor-too-short", ()
+        if _speech_overlap_ms(pred_left[0], pred_left[1], speech) <= 0:
+            return "revised-anchor-speech-absent", ()
+        item_l = returned[cw.left_anchor_pos]
+        assert item_l.start_s is not None and item_l.end_s is not None
+        revisions.append(
+            _AnchorRevisionSpec(
+                role="left",
+                eff_index=cand.left_eff_index,
+                eff_unit=cand.left_eff,
+                raw_unit=cand.left_raw,
+                new_start_ms=pred_left[0],
+                new_end_ms=pred_left[1],
+                local_start_s=item_l.start_s,
+                local_end_s=item_l.end_s,
+            )
+        )
+    else:
+        if abs(pred_left[0] - left_start_ms) > tol or abs(pred_left[1] - left_end_ms) > tol:
+            return "anchor-drift-over-tolerance", ()
+
+    if right_implicated:
+        if not cw.right_ctx_eff:
+            return "revised-anchor-lacks-external-context", ()
+        if not (right_start_ms < pred_right[0] < pred_right[1] <= right_end_ms):
+            return "anchor-revision-out-of-bounds", ()
+        if abs(pred_right[1] - right_end_ms) > tol:
+            return "anchor-outer-boundary-drift-over-tolerance", ()
+        if (
+            abs(pred_right[0] - right_start_ms) > policy.max_anchor_shift_ms
+            or abs(pred_right[1] - right_end_ms) > policy.max_anchor_shift_ms
+        ):
+            return "anchor-shift-over-limit", ()
+        if pred_right[1] - pred_right[0] < policy.min_token_ms:
+            return "revised-anchor-too-short", ()
+        if _speech_overlap_ms(pred_right[0], pred_right[1], speech) <= 0:
+            return "revised-anchor-speech-absent", ()
+        item_r = returned[cw.right_anchor_pos]
+        assert item_r.start_s is not None and item_r.end_s is not None
+        revisions.append(
+            _AnchorRevisionSpec(
+                role="right",
+                eff_index=cand.right_eff_index,
+                eff_unit=cand.right_eff,
+                raw_unit=cand.right_raw,
+                new_start_ms=pred_right[0],
+                new_end_ms=pred_right[1],
+                local_start_s=item_r.start_s,
+                local_end_s=item_r.end_s,
+            )
+        )
+    else:
+        if abs(pred_right[0] - right_start_ms) > tol or abs(pred_right[1] - right_end_ms) > tol:
+            return "anchor-drift-over-tolerance", ()
+
+    return None, tuple(revisions)
 
 
 def _verify_alignment_window(

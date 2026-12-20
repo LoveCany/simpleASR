@@ -63,19 +63,29 @@ change, identify the failure case, unchanged baseline, test inputs, expected
 improvement, regression metrics, and architectural invariants. Keep baseline
 artifacts and configurations available for replay; do not overwrite them.
 
-Use one Codex → AGY → Codex round per improvement. The objective is to reduce
-Codex usage and waiting cost while preserving engineering quality and evidence.
+Use one Codex → AGY → Codex round per improvement. Optimize combined usage,
+end-to-end completion time, and delivery quality per accepted improvement.
+Engineering correctness and credible evidence remain required.
 
-- Codex defines scope, constraints and observable acceptance criteria from
-  existing project knowledge, retaining decisions about core architecture,
-  public interfaces, algorithm goals and irreversible changes.
-- AGY owns investigation, reproduction, root-cause analysis, technical design,
-  implementation, regression tests, controlled experiments and reports. Provide
-  concise task context and artifact paths; reuse established baselines.
+- Codex uses current session knowledge and verified historical results to
+  narrow the problem and select the technical direction when inexpensive.
+  Define scope, constraints, observable acceptance criteria, and retain
+  decisions about core architecture, public interfaces, algorithm goals and
+  irreversible changes.
+- Allocate work according to uncertainty: when the cause and direction are
+  established, delegate targeted confirmation, implementation and verification.
+  When uncertain, delegate bounded empirical investigation and design with
+  priorities and stopping conditions. Provide concise context and artifact
+  paths; reuse established baselines. AGY owns assigned implementation,
+  regression tests, controlled experiments and reports, with local design
+  autonomy. Do not require exhaustive alternatives when evidence supports a
+  sound approach; reassess rather than implement if a key assumption fails.
 - Save AGY's streaming output in a distinct local log. During execution, wait
   on the same run and inspect logs only for troubleshooting or verification.
   Keep a single implementation writer and coordinate GPU use. Avoid duplicate
   investigation, extra orchestration infrastructure and unnecessary reviewers.
+  Codex may perform useful independent work during execution if it avoids
+  duplication and conflicting edits; do not manufacture work to fill waiting time.
 - Codex independently reviews the actual diff, critical algorithm contracts,
   tests and comparable artifacts. Repeat checks or experiments only where risk
   or insufficient evidence warrants it. Report gaps and distinguish proxy

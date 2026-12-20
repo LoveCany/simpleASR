@@ -198,7 +198,19 @@ separator (stripped by the aligner) that preserves the exact raw token sequence,
 or abstains. Pass `--context-tokens N` (`1`–`3`, default `0`) to opt into
 bounded progressive same-span context-window retries for failed or `< 500 ms`
 groups; every included inner and outer anchor must agree within
-`--anchor-tolerance-ms`. Raw `invalid-interval` issues remain recorded; only verified
+`--anchor-tolerance-ms`. Pass `--max-anchor-shift-ms M` (`1`–`480`, default `0`;
+requires `--context-tokens >= 1`) to additionally opt into bounded local joint
+re-alignment on previously `insufficient-gap` groups: only the directly
+implicated adjacent anchor(s) may retract inward to an aligner-returned
+sub-interval with both endpoints within `M` ms of their original boundaries
+(and the outer endpoint also within `--anchor-tolerance-ms`), backed by
+verified immutable outer context anchors, positive minimum durations, required
+valid speech evidence overlapping each recovered token and revised anchor
+(abstaining when speech evidence is unavailable), and no conflicts with
+standard recovery or neighboring anchor revisions. Raw timing evidence,
+recognized text, links, and unrelated effective units remain unchanged, and all
+revised anchor intervals and raw model returns are recorded in recovery
+metadata. Raw `invalid-interval` issues remain recorded; only verified
 links reduce `unprojected-timing`. Use new output paths; existing outputs and
 repeated recovery are rejected. Recovered intervals remain model-derived
 candidates for review.

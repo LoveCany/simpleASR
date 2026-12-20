@@ -95,6 +95,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         help="opt-in bounded same-span context tokens per side for retry (0-3, default 0)",
     )
+    recover.add_argument(
+        "--max-anchor-shift-ms",
+        type=int,
+        help=(
+            "opt-in bounded endpoint shift in ms (both endpoints) for directly implicated anchors on "
+            "insufficient-gap groups when valid speech evidence is available "
+            "(0-480, default 0; requires --context-tokens >= 1)"
+        ),
+    )
     download = commands.add_parser("download-models", help="download complete Hugging Face snapshots")
     download.add_argument("--engine", choices=(*REPOSITORIES.keys(), "all"), required=True)
     download.add_argument("--dir", type=Path, default=Path("models"))
@@ -163,10 +172,13 @@ def run(args: argparse.Namespace) -> int:
             config_path=config_path,
             anchor_tolerance_ms=args.anchor_tolerance_ms,
             context_tokens=args.context_tokens,
+            max_anchor_shift_ms=args.max_anchor_shift_ms,
         )
+        revised = summary.get("revised_anchor_count", 0)
+        revised_note = f"; revised {revised} anchor(s)" if revised else ""
         print(
             f"Created {args.output} ({count} cues; recovered {summary['accepted_raw_units']} units "
-            f"in {summary['accepted_groups']}/{summary['attempted_groups']} attempted groups)"
+            f"in {summary['accepted_groups']}/{summary['attempted_groups']} attempted groups{revised_note})"
         )
         return 0
     if args.command == "render-review":
