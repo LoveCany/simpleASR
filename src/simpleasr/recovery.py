@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 import wave
 from collections import Counter
 from contextlib import contextmanager
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
 
 ALGORITHM = "qwen3-forced-aligner-zero-duration-recovery-v1"
 AlignerFn = Callable[["ndarray", int, str, str], tuple[LocalTimedUnit, ...]]
+_JAPANESE_RETRY_SEPARATORS = (" ", "、", ",")
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,6 +320,65 @@ def _retry_text(tokens: tuple[str, ...], language: str) -> str:
     return " ".join(tokens)
 
 
+def _is_qwen_kept_char(ch: str) -> bool:
+    """Match qwen-asr 0.0.6 Qwen3ForceAlignProcessor.is_kept_char."""
+    if ch == "'":
+        return True
+    cat = unicodedata.category(ch)
+    return cat.startswith("L") or cat.startswith("N")
+
+
+def _qwen_clean_token(token: str) -> str:
+    return "".join(ch for ch in token if _is_qwen_kept_char(ch))
+
+
+def _tokenize_japanese_for_aligner(text: str) -> tuple[str, ...] | None:
+    """Mirror qwen-asr 0.0.6 Qwen3ForceAlignProcessor.tokenize_japanese."""
+    try:
+        import nagisa
+    except ImportError:
+        return None
+    words = nagisa.tagging(text).words
+    tokens: list[str] = []
+    for word in words:
+        cleaned = _qwen_clean_token(word)
+        if cleaned:
+            tokens.append(cleaned)
+    return tuple(tokens)
+
+
+def _same_lexical_retokenization(expected_tokens: tuple[str, ...], returned: tuple[LocalTimedUnit, ...]) -> bool:
+    """Return True only when returned tokens preserve the exact lexical stream without empty/punctuation tokens."""
+    if not returned:
+        return False
+    returned_lexical = tuple(lexical_chars(item.text) for item in returned)
+    if any(not tok for tok in returned_lexical):
+        return False
+    expected_lexical = tuple(lexical_chars(tok) for tok in expected_tokens)
+    return "".join(returned_lexical) == "".join(expected_lexical)
+
+
+def _select_japanese_separator_retry_text(
+    expected_tokens: tuple[str, ...],
+    initial_retry_text: str,
+) -> tuple[str, str] | None:
+    """Choose a non-lexical separator that makes Nagisa reproduce exact expected_tokens."""
+    if any(not tok or _qwen_clean_token(tok) != tok for tok in expected_tokens):
+        return None
+    initial_tokens = _tokenize_japanese_for_aligner(initial_retry_text)
+    if initial_tokens is None or initial_tokens == expected_tokens:
+        return None
+    for sep in _JAPANESE_RETRY_SEPARATORS:
+        if any(_is_qwen_kept_char(ch) for ch in sep) or lexical_chars(sep):
+            continue
+        candidate = sep.join(expected_tokens)
+        if candidate == initial_retry_text:
+            continue
+        if _tokenize_japanese_for_aligner(candidate) == expected_tokens:
+            return candidate, sep
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class _CandidateGroup:
     span: RawSpan
@@ -563,6 +624,7 @@ def recover_artifact(
     accepted_groups = 0
     rejected_after_align = 0
     rejected_after_align_raw = 0
+    tokenization_retry_groups = 0
 
     for cand in eligible:
         attempted_raw_units += len(cand.omitted)
@@ -571,7 +633,33 @@ def recover_artifact(
         left_start_ms, left_end_ms = cand.left_eff.timing.start_ms, cand.left_eff.timing.end_ms
         right_start_ms, right_end_ms = cand.right_eff.timing.start_ms, cand.right_eff.timing.end_ms
 
-        returned = aligner(local_wave, rate, cand.retry_text, cand.span.language)
+        retry_text = cand.retry_text
+        returned = aligner(local_wave, rate, retry_text, cand.span.language)
+        reason = _verify_candidate_alignment(cand, returned, offset_s, policy, speech)
+        tokenization_retry: dict[str, Any] | None = None
+
+        if (
+            reason == "token-sequence-mismatch"
+            and cand.span.language.lower() == "japanese"
+            and _same_lexical_retokenization(cand.expected_tokens, returned)
+        ):
+            selected = _select_japanese_separator_retry_text(cand.expected_tokens, retry_text)
+            if selected is not None:
+                alt_text, separator = selected
+                initial_returned_audit = [
+                    {"text": item.text, "start_s": raw_number(item.start_s), "end_s": raw_number(item.end_s)}
+                    for item in returned
+                ]
+                retry_text = alt_text
+                returned = aligner(local_wave, rate, retry_text, cand.span.language)
+                reason = _verify_candidate_alignment(cand, returned, offset_s, policy, speech)
+                tokenization_retry = {
+                    "initial_retry_text": cand.retry_text,
+                    "initial_returned_local_timestamps": initial_returned_audit,
+                    "separator": separator,
+                }
+                tokenization_retry_groups += 1
+
         returned_audit = [
             {"text": item.text, "start_s": raw_number(item.start_s), "end_s": raw_number(item.end_s)}
             for item in returned
@@ -588,13 +676,14 @@ def recover_artifact(
             "sample_rate": rate,
             "window_ms": [left_start_ms, right_end_ms],
             "free_gap_ms": [left_end_ms, right_start_ms],
-            "retry_text": cand.retry_text,
+            "retry_text": retry_text,
             "expected_tokens": list(cand.expected_tokens),
             "returned_local_timestamps": returned_audit,
             "stage": "alignment",
         }
+        if tokenization_retry is not None:
+            record["tokenization_retry"] = tokenization_retry
 
-        reason = _verify_candidate_alignment(cand, returned, offset_s, policy, speech)
         if reason is not None:
             record["status"] = "rejected"
             record["reason"] = reason
@@ -647,6 +736,7 @@ def recover_artifact(
             "attempted_raw_units": attempted_raw_units,
             "accepted_raw_units": len(accepted_raw_ids),
             "rejected_raw_units": rejected_after_align_raw,
+            "tokenization_retry_groups": tokenization_retry_groups,
             "rejection_reasons": dict(rejection_reasons),
         },
         "accepted_raw_ids": accepted_raw_ids,

@@ -192,7 +192,10 @@ spans, recognized text, manifest, refinement metadata, and original effective
 units unchanged, and inserts recovered effective units only when a contiguous
 omitted group is bracketed by adjacent same-span anchors with sufficient free
 gap, exact one-to-one token agreement, bounded anchor agreement, and monotonic
-in-gap intervals. Raw `invalid-interval` issues remain recorded; only verified
+in-gap intervals. When Japanese Nagisa re-tokenization shifts boundaries on the
+concatenated retry text, recovery retries once with a verified non-lexical
+separator (stripped by the aligner) that preserves the exact raw token sequence,
+or abstains. Raw `invalid-interval` issues remain recorded; only verified
 links reduce `unprojected-timing`. Use new output paths; existing outputs and
 repeated recovery are rejected. Recovered intervals remain model-derived
 candidates for review.

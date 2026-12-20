@@ -63,35 +63,29 @@ change, identify the failure case, unchanged baseline, test inputs, expected
 improvement, regression metrics, and architectural invariants. Keep baseline
 artifacts and configurations available for replay; do not overwrite them.
 
-For each improvement, complete both review gates before starting the next:
+Use one Codex → AGY → Codex round per improvement. The objective is to reduce
+Codex usage and waiting cost while preserving engineering quality and evidence.
 
-1. **Implementation and tests:** implement the smallest coherent change and add
-   regression/contract tests (including failure paths). Run lint, format and tests.
-2. **Independent code review:** when subagents are available, assign a read-only
-   reviewer who did not implement the change. Check contracts, correctness,
-   boundaries, resource lifetime, configuration, error handling and tests.
-   Report concrete findings with severity and file/line references.
-3. **Independent behavior review:** assign a separate reviewer to inspect the
-   same-input baseline and new outputs, using benchmark artifacts and actual
-   sample inference/replay where appropriate. Specify unchanged parameters,
-   scope, omissions, timestamp/subtitle behavior, runtime if measured, and
-   any regressions. Avoid simultaneous heavyweight GPU inference; the lead
-   coordinates GPU runs. Clearly distinguish proxy metrics from human truth.
-4. **Close the loop:** the lead triages both reviews, resolves blocking findings,
-   adds regression tests, and reruns the affected checks and comparisons. If the
-   change has no verified improvement, keep it opt-in/candidate-only, or reject
-   it; do not promote a new default based solely on heuristic metrics. Record
-   evidence, limitations, unresolved risks and next action in the local roadmap.
-
-The lead owns the final decision and integration. Review agents must not edit
-the same files as implementers or launch GPU jobs without coordination. If an
-independent reviewer or real-model verification is unavailable, explicitly
-record that limitation instead of treating the review as passed. For the ongoing
-Codex–AGY development workflow, the owner authorizes committing and pushing
-each independently reviewed round. Summarize the changes and evidence before
-publishing. Keep experimental candidates disabled until validated, and exclude
-private samples, local reports, session handoffs, and credentials from commits.
-Codex owns Git operations; AGY implements and tests within the assigned scope.
+- Codex defines scope, constraints and observable acceptance criteria from
+  existing project knowledge, retaining decisions about core architecture,
+  public interfaces, algorithm goals and irreversible changes.
+- AGY owns investigation, reproduction, root-cause analysis, technical design,
+  implementation, regression tests, controlled experiments and reports. Provide
+  concise task context and artifact paths; reuse established baselines.
+- Save AGY's streaming output in a distinct local log. During execution, wait
+  on the same run and inspect logs only for troubleshooting or verification.
+  Keep a single implementation writer and coordinate GPU use. Avoid duplicate
+  investigation, extra orchestration infrastructure and unnecessary reviewers.
+- Codex independently reviews the actual diff, critical algorithm contracts,
+  tests and comparable artifacts. Repeat checks or experiments only where risk
+  or insufficient evidence warrants it. Report gaps and distinguish proxy
+  metrics from human ground truth. If delivery or review fails, preserve the
+  current results and stop with required corrections; no automatic repair,
+  retry or second delegation.
+- Keep unvalidated candidates opt-in. Record evidence, limitations and next
+  priorities in the local roadmap. On successful acceptance, Codex summarizes,
+  commits and pushes the reviewed change. Exclude private samples, local reports,
+  session handoffs and credentials. Record usage only when directly available.
 
 Before handing off a change, run:
 

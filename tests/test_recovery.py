@@ -17,6 +17,8 @@ from simpleasr.execution import resolve_execution_plan
 from simpleasr.media import AudioSource
 from simpleasr.recovery import (
     RecoveryPolicy,
+    _select_japanese_separator_retry_text,
+    _tokenize_japanese_for_aligner,
     open_qwen_aligner,
     recover_artifact,
     recover_from_audio,
@@ -909,3 +911,448 @@ def test_additional_safety_guards_precision_audio_padding_and_shared_anchor(tmp_
         ("recovered:span-0/timing-3", "え", 2000, 2300),
         ("unit-2", "お", 2500, 2900),
     ]
+
+
+def test_japanese_retokenization_retry_recovers_space_and_comma_separated_groups(tmp_path: Path) -> None:
+    """Demonstrate Nagisa re-tokenization regression before fix and exact-boundary recovery after."""
+    waveform = np.zeros(80000, dtype=np.float32)
+
+    # Case 1: Space-separated retry (MC span-3/timing-7..8: '越しいただきありがとうござい' shifts 'い').
+    assert _tokenize_japanese_for_aligner("越しいただきありがとうござい") == (
+        "越し",
+        "いただき",
+        "ありがとう",
+        "ござい",
+    )
+    assert _tokenize_japanese_for_aligner("越しい ただき ありがとう ござい") == (
+        "越しい",
+        "ただき",
+        "ありがとう",
+        "ござい",
+    )
+
+    raw_space = (
+        RawTiming("span-0/timing-0", "越しい", 0.5, 0.82),
+        RawTiming("span-0/timing-1", "ただき", 0.82, 0.82),
+        RawTiming("span-0/timing-2", "ありがとう", 1.06, 1.06),
+        RawTiming("span-0/timing-3", "ござい", 1.78, 2.1),
+    )
+    art_space = _qwen_artifact(
+        tmp_path,
+        raw_units=raw_space,
+        effective=[TimedUnit("越しい", 500, 820), TimedUnit("ござい", 1780, 2100)],
+        links=(("span-0/timing-0",), ("span-0/timing-3",)),
+        metadata={"refinement": {"speech_intervals_ms": [[400, 2200]]}},
+    )
+    seen_space: list[str] = []
+
+    def nagisa_space_aligner(_wave, _sr, text: str, _lang: str) -> tuple[LocalTimedUnit, ...]:
+        seen_space.append(text)
+        tokens = _tokenize_japanese_for_aligner(text)
+        assert tokens is not None
+        if tokens == ("越し", "いただき", "ありがとう", "ござい"):
+            return (
+                LocalTimedUnit("越し", 0.08, 0.32),
+                LocalTimedUnit("いただき", 0.32, 0.64),
+                LocalTimedUnit("ありがとう", 0.8, 1.28),
+                LocalTimedUnit("ござい", 1.36, 1.6),
+            )
+        assert tokens == ("越しい", "ただき", "ありがとう", "ござい")
+        return (
+            LocalTimedUnit("越しい", 0.0, 0.32),
+            LocalTimedUnit("ただき", 0.56, 0.64),
+            LocalTimedUnit("ありがとう", 0.8, 1.28),
+            LocalTimedUnit("ござい", 1.36, 1.6),
+        )
+
+    rec_space = recover_artifact(art_space, waveform, nagisa_space_aligner)
+    assert seen_space == ["越しいただきありがとうござい", "越しい ただき ありがとう ござい"]
+    assert [(u.id, u.timing.text, u.timing.start_ms, u.timing.end_ms) for u in rec_space.effective_units] == [
+        ("unit-0", "越しい", 500, 820),
+        ("recovered:span-0/timing-1", "ただき", 1060, 1140),
+        ("recovered:span-0/timing-2", "ありがとう", 1300, 1780),
+        ("unit-1", "ござい", 1780, 2100),
+    ]
+    audit_space = rec_space.to_transcript().metadata["recovery"]
+    assert audit_space["summary"]["tokenization_retry_groups"] == 1
+    assert audit_space["summary"]["accepted_raw_units"] == 2
+    group_space = audit_space["groups"][0]
+    assert group_space["retry_text"] == "越しい ただき ありがとう ござい"
+    assert group_space["tokenization_retry"]["initial_retry_text"] == "越しいただきありがとうござい"
+    assert group_space["tokenization_retry"]["separator"] == " "
+    assert [t["text"] for t in group_space["tokenization_retry"]["initial_returned_local_timestamps"]] == [
+        "越し",
+        "いただき",
+        "ありがとう",
+        "ござい",
+    ]
+
+    # Case 2: Japanese comma fallback when both concatenated and space-separated merge ('まし' + 'て' -> 'まして'),
+    # while preserving refined source punctuation on the existing effective anchors.
+    assert _tokenize_japanese_for_aligner("まして塩止め") == ("まして", "塩止め")
+    assert _tokenize_japanese_for_aligner("まし て 塩止め") == ("まして", "塩止め")
+    assert _tokenize_japanese_for_aligner("まし、て、塩止め") == ("まし", "て", "塩止め")
+
+    raw_comma = (
+        RawTiming("span-0/timing-0", "まし", 0.5, 0.74),
+        RawTiming("span-0/timing-1", "て", 0.74, 0.74),
+        RawTiming("span-0/timing-2", "塩止め", 1.46, 1.78),
+    )
+    art_comma = _qwen_artifact(
+        tmp_path,
+        raw_units=raw_comma,
+        effective=[TimedUnit("まし、", 500, 740), TimedUnit("塩止め。", 1460, 1780)],
+        links=(("span-0/timing-0",), ("span-0/timing-2",)),
+        span_text="まし、て、塩止め。",
+        metadata={"refinement": {"speech_intervals_ms": [[400, 1900]]}},
+    )
+    seen_comma: list[str] = []
+
+    def nagisa_comma_aligner(_wave, _sr, text: str, _lang: str) -> tuple[LocalTimedUnit, ...]:
+        seen_comma.append(text)
+        tokens = _tokenize_japanese_for_aligner(text)
+        assert tokens is not None
+        if tokens == ("まして", "塩止め"):
+            return (LocalTimedUnit("まして", 0.0, 0.56), LocalTimedUnit("塩止め", 0.96, 1.28))
+        assert tokens == ("まし", "て", "塩止め")
+        return (
+            LocalTimedUnit("まし", 0.0, 0.24),
+            LocalTimedUnit("て", 0.24, 0.56),
+            LocalTimedUnit("塩止め", 0.96, 1.28),
+        )
+
+    rec_comma = recover_artifact(art_comma, waveform, nagisa_comma_aligner)
+    assert seen_comma == ["まして塩止め", "まし、て、塩止め"]
+    assert [(u.id, u.timing.text, u.timing.start_ms, u.timing.end_ms) for u in rec_comma.effective_units] == [
+        ("unit-0", "まし、", 500, 740),
+        ("recovered:span-0/timing-1", "て", 740, 1060),
+        ("unit-1", "塩止め。", 1460, 1780),
+    ]
+    assert rec_comma.to_transcript().metadata["recovery"]["groups"][0]["tokenization_retry"]["separator"] == "、"
+
+
+def test_japanese_retokenization_retry_repeated_tokens_preserves_order_and_provenance(tmp_path: Path) -> None:
+    """Repeated omitted tokens ('はい', 'はい') must recover distinct sequential units without swapping."""
+    waveform = np.zeros(80000, dtype=np.float32)
+    assert _tokenize_japanese_for_aligner("ねはいはい改め") == ("ねはい", "はい", "改め")
+    assert _tokenize_japanese_for_aligner("ね はい はい 改め") == ("ね", "はい", "はい", "改め")
+
+    raw = (
+        RawTiming("span-0/timing-0", "ね", 0.5, 0.8),
+        RawTiming("span-0/timing-1", "はい", 0.8, 0.8),
+        RawTiming("span-0/timing-2", "はい", 1.2, 1.2),
+        RawTiming("span-0/timing-3", "改め", 1.8, 2.2),
+    )
+    art = _qwen_artifact(
+        tmp_path,
+        raw_units=raw,
+        effective=[TimedUnit("ね。", 500, 800), TimedUnit("改め", 1800, 2200)],
+        links=(("span-0/timing-0",), ("span-0/timing-3",)),
+        span_text="ね。はいはい改め",
+    )
+    calls: list[str] = []
+
+    def aligner(_w, _sr, text: str, _lang: str) -> tuple[LocalTimedUnit, ...]:
+        calls.append(text)
+        if text == "ねはいはい改め":
+            return (
+                LocalTimedUnit("ねはい", 0.0, 0.6),
+                LocalTimedUnit("はい", 0.6, 1.1),
+                LocalTimedUnit("改め", 1.3, 1.7),
+            )
+        assert text == "ね はい はい 改め"
+        return (
+            LocalTimedUnit("ね", 0.0, 0.3),
+            LocalTimedUnit("はい", 0.35, 0.65),
+            LocalTimedUnit("はい", 0.8, 1.15),
+            LocalTimedUnit("改め", 1.3, 1.7),
+        )
+
+    rec = recover_artifact(art, waveform, aligner)
+    assert calls == ["ねはいはい改め", "ね はい はい 改め"]
+    assert [(u.id, u.raw_ids, u.timing.text, u.timing.start_ms, u.timing.end_ms) for u in rec.effective_units] == [
+        ("unit-0", ("span-0/timing-0",), "ね。", 500, 800),
+        ("recovered:span-0/timing-1", ("span-0/timing-1",), "はい", 850, 1150),
+        ("recovered:span-0/timing-2", ("span-0/timing-2",), "はい", 1300, 1650),
+        ("unit-1", ("span-0/timing-3",), "改め", 1800, 2200),
+    ]
+
+
+@pytest.mark.parametrize(
+    "case, raw_tokens, first_returned",
+    [
+        (
+            "changed_text",
+            ("まし", "て", "塩止め"),
+            (LocalTimedUnit("まし", 0.0, 0.24), LocalTimedUnit("で", 0.3, 0.5), LocalTimedUnit("塩止め", 0.96, 1.28)),
+        ),
+        (
+            "extra_punctuation_token",
+            ("まし", "て", "塩止め"),
+            (
+                LocalTimedUnit("まし", 0.0, 0.24),
+                LocalTimedUnit("、", 0.24, 0.3),
+                LocalTimedUnit("て", 0.3, 0.56),
+                LocalTimedUnit("塩止め", 0.96, 1.28),
+            ),
+        ),
+        (
+            "empty_returned",
+            ("まし", "て", "塩止め"),
+            (),
+        ),
+        (
+            "unseparable_self_split",
+            ("何", "か", "愛さ"),
+            (
+                LocalTimedUnit("何", 0.0, 0.24),
+                LocalTimedUnit("か", 0.3, 0.56),
+                LocalTimedUnit("愛", 0.96, 1.12),
+                LocalTimedUnit("さ", 1.12, 1.28),
+            ),
+        ),
+        (
+            "raw_token_with_punctuation",
+            ("まし", "て。", "塩止め"),
+            (LocalTimedUnit("まして", 0.0, 0.56), LocalTimedUnit("塩止め", 0.96, 1.28)),
+        ),
+        (
+            "ambiguous_already_matching_nagisa",
+            ("びっくり", "なんか", "ごめん"),
+            (
+                LocalTimedUnit("びっくり", 0.0, 0.24),
+                LocalTimedUnit("なん", 0.3, 0.5),
+                LocalTimedUnit("か", 0.5, 0.7),
+                LocalTimedUnit("ごめん", 0.96, 1.28),
+            ),
+        ),
+    ],
+)
+def test_japanese_retokenization_abstains_on_changed_ambiguous_punctuation_or_unseparable(
+    tmp_path: Path,
+    case: str,
+    raw_tokens: tuple[str, str, str],
+    first_returned: tuple[LocalTimedUnit, ...],
+) -> None:
+    """Changed lexical stream, punctuation tokens, unseparable splits, or non-Nagisa mismatches must NOT retry."""
+    waveform = np.zeros(80000, dtype=np.float32)
+    raw = (
+        RawTiming("span-0/timing-0", raw_tokens[0], 0.5, 0.74),
+        RawTiming("span-0/timing-1", raw_tokens[1], 0.9, 0.9),
+        RawTiming("span-0/timing-2", raw_tokens[2], 1.46, 1.78),
+    )
+    art = _qwen_artifact(
+        tmp_path,
+        raw_units=raw,
+        effective=[TimedUnit(raw_tokens[0], 500, 740), TimedUnit(raw_tokens[2], 1460, 1780)],
+        links=(("span-0/timing-0",), ("span-0/timing-2",)),
+    )
+    calls: list[str] = []
+
+    def aligner(_w, _sr, text: str, _lang: str) -> tuple[LocalTimedUnit, ...]:
+        calls.append(text)
+        return first_returned
+
+    rec = recover_artifact(art, waveform, aligner)
+    assert len(calls) == 1, f"{case} should not trigger a retry"
+    assert rec.effective_units == art.effective_units
+    audit = rec.to_transcript().metadata["recovery"]
+    assert audit["summary"]["tokenization_retry_groups"] == 0
+    assert audit["summary"]["accepted_groups"] == 0
+    assert audit["groups"][0]["reason"] == "token-sequence-mismatch"
+    assert "tokenization_retry" not in audit["groups"][0]
+
+
+@pytest.mark.parametrize(
+    "case, retried_returned, expected_reason",
+    [
+        (
+            "zero_duration",
+            (
+                LocalTimedUnit("まし", 0.0, 0.24),
+                LocalTimedUnit("て", 0.32, 0.32),
+                LocalTimedUnit("塩止め", 0.96, 1.28),
+            ),
+            "invalid-or-out-of-window-interval",
+        ),
+        (
+            "anchor_drift",
+            (
+                LocalTimedUnit("まし", 0.0, 0.55),
+                LocalTimedUnit("て", 0.6, 0.8),
+                LocalTimedUnit("塩止め", 0.96, 1.28),
+            ),
+            "anchor-drift-over-tolerance",
+        ),
+        (
+            "too_short",
+            (
+                LocalTimedUnit("まし", 0.0, 0.24),
+                LocalTimedUnit("て", 0.4, 0.45),
+                LocalTimedUnit("塩止め", 0.96, 1.28),
+            ),
+            "recovered-token-too-short",
+        ),
+        (
+            "outside_original_gap",
+            (
+                LocalTimedUnit("まし", 0.0, 0.16),
+                LocalTimedUnit("て", 0.18, 0.4),
+                LocalTimedUnit("塩止め", 0.96, 1.28),
+            ),
+            "recovered-token-outside-original-gap",
+        ),
+        (
+            "overlap_returned",
+            (
+                LocalTimedUnit("まし", 0.0, 0.3),
+                LocalTimedUnit("て", 0.28, 0.56),
+                LocalTimedUnit("塩止め", 0.96, 1.28),
+            ),
+            "non-monotonic-or-overlapping-returned-intervals",
+        ),
+        (
+            "speech_absent",
+            (
+                LocalTimedUnit("まし", 0.0, 0.24),
+                LocalTimedUnit("て", 0.3, 0.5),
+                LocalTimedUnit("塩止め", 0.96, 1.28),
+            ),
+            "recovered-token-speech-absent",
+        ),
+    ],
+)
+def test_japanese_retokenization_retry_still_enforces_all_boundary_guards(
+    tmp_path: Path,
+    case: str,
+    retried_returned: tuple[LocalTimedUnit, ...],
+    expected_reason: str,
+) -> None:
+    """After separator retry restores exact tokens, invalid boundaries must still be rejected."""
+    waveform = np.zeros(80000, dtype=np.float32)
+    raw = (
+        RawTiming("span-0/timing-0", "まし", 0.5, 0.74),
+        RawTiming("span-0/timing-1", "て", 0.9, 0.9),
+        RawTiming("span-0/timing-2", "塩止め", 1.46, 1.78),
+    )
+    metadata = (
+        {"refinement": {"speech_intervals_ms": [[500, 740], [1150, 1400], [1460, 1780]]}}
+        if case == "speech_absent"
+        else None
+    )
+    art = _qwen_artifact(
+        tmp_path,
+        raw_units=raw,
+        effective=[TimedUnit("まし", 500, 740), TimedUnit("塩止め", 1460, 1780)],
+        links=(("span-0/timing-0",), ("span-0/timing-2",)),
+        metadata=metadata,
+    )
+    calls: list[str] = []
+
+    def aligner(_w, _sr, text: str, _lang: str) -> tuple[LocalTimedUnit, ...]:
+        calls.append(text)
+        if text == "まして塩止め":
+            return (LocalTimedUnit("まして", 0.0, 0.56), LocalTimedUnit("塩止め", 0.96, 1.28))
+        assert text == "まし、て、塩止め"
+        return retried_returned
+
+    rec = recover_artifact(art, waveform, aligner)
+    assert calls == ["まして塩止め", "まし、て、塩止め"]
+    assert rec.effective_units == art.effective_units
+    audit = rec.to_transcript().metadata["recovery"]
+    assert audit["summary"]["tokenization_retry_groups"] == 1
+    assert audit["summary"]["accepted_groups"] == 0
+    assert audit["groups"][0]["reason"] == expected_reason
+    assert audit["groups"][0]["tokenization_retry"]["separator"] == "、"
+
+
+def test_previously_accepted_path_and_non_japanese_do_not_retry(tmp_path: Path, monkeypatch) -> None:
+    """Already-matching Japanese paths (including ASCII-spaced D 4 DJ) and non-Japanese never retry."""
+    waveform = np.zeros(80000, dtype=np.float32)
+    raw = (
+        RawTiming("span-0/timing-0", "D", 0.5, 0.66),
+        RawTiming("span-0/timing-1", "4", 0.66, 0.66),
+        RawTiming("span-0/timing-2", "DJ", 0.9, 1.22),
+    )
+    art = _qwen_artifact(
+        tmp_path,
+        raw_units=raw,
+        effective=[TimedUnit("D", 500, 660), TimedUnit("DJ", 900, 1220)],
+        links=(("span-0/timing-0",), ("span-0/timing-2",)),
+        span_text="D4DJ",
+    )
+    calls: list[str] = []
+
+    def aligner(_w, _sr, text: str, _lang: str) -> tuple[LocalTimedUnit, ...]:
+        calls.append(text)
+        return (
+            LocalTimedUnit("D", 0.0, 0.16),
+            LocalTimedUnit("4", 0.16, 0.32),
+            LocalTimedUnit("DJ", 0.4, 0.72),
+        )
+
+    rec = recover_artifact(art, waveform, aligner)
+    assert calls == ["D 4 DJ"]
+    assert rec.effective_units[1].timing == TimedUnit("4", 660, 820, None)
+    audit = rec.to_transcript().metadata["recovery"]
+    assert audit["summary"]["tokenization_retry_groups"] == 0
+    assert "tokenization_retry" not in audit["groups"][0]
+
+    # Non-Japanese mismatch does not invoke Japanese Nagisa retry.
+    eng_timeline = AudioTimeline(16000, 80000)
+    eng_audio = AudioSource("src-en", "aud-en", tmp_path / "en.wav", eng_timeline)
+    eng_span = RawSpan(
+        "span-0",
+        "don't stop now",
+        "English",
+        "model-input",
+        "word",
+        (
+            RawTiming("span-0/timing-0", "don't", 0.5, 0.8),
+            RawTiming("span-0/timing-1", "stop", 1.0, 1.0),
+            RawTiming("span-0/timing-2", "now", 1.4, 1.8),
+        ),
+        window=AudioWindow("aud-en", SampleRange(0, 80000), SampleRange(0, 80000)),
+        cut_reason="source-end",
+    )
+    eng_cfg = AppConfig(engine="qwen3-asr")
+    eng_cfg.inference.device = "cpu"
+    eng_cfg.inference.language = "en"
+    eng_art = AcousticArtifact.from_result(
+        eng_audio,
+        Transcript(
+            "qwen3-asr-1.7b",
+            "English",
+            "don't stop now",
+            [TimedUnit("don't", 500, 800), TimedUnit("now", 1400, 1800)],
+        ),
+        EvidenceBundle((eng_span,), (("span-0/timing-0",), ("span-0/timing-2",))),
+        plan=resolve_execution_plan(eng_cfg, tmp_path),
+        device="cpu",
+    )
+    eng_calls: list[str] = []
+    rec_eng = recover_artifact(
+        eng_art,
+        waveform,
+        lambda _w, _sr, text, _lang: (
+            eng_calls.append(text)
+            or (
+                LocalTimedUnit("don'tstop", 0.0, 0.5),
+                LocalTimedUnit("now", 0.9, 1.3),
+            )
+        ),
+    )
+    assert eng_calls == ["don't stop now"]
+    assert rec_eng.effective_units == eng_art.effective_units
+    assert rec_eng.to_transcript().metadata["recovery"]["summary"]["tokenization_retry_groups"] == 0
+
+    # ASCII comma fallback works when space and Japanese comma both fail in tokenizer.
+    monkeypatch.setattr(
+        "simpleasr.recovery._tokenize_japanese_for_aligner",
+        lambda text: ("A", "B", "C") if text == "A,B,C" else ("AB", "C"),
+    )
+    assert _select_japanese_separator_retry_text(("A", "B", "C"), "ABC") == ("A,B,C", ",")
+
+    # Missing nagisa degrades safely to abstention (returns None).
+    monkeypatch.setattr("simpleasr.recovery._tokenize_japanese_for_aligner", lambda _text: None)
+    assert _select_japanese_separator_retry_text(("まし", "て", "塩止め"), "まして塩止め") is None
